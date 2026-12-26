@@ -1,0 +1,9 @@
+/// Annex B units, parameter sets, slice headers, picture order and reference pictures
+/// for low-latency H.264 and H.265 streams. All input and output is in memory.
+Package {
+    name: "bitstream"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: []
+}

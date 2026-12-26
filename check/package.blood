@@ -1,0 +1,6 @@
+Package {
+    name: "samples"
+    src: "."
+    caps: [.Stdio]
+    deps: [Dep { name: "bitstream", source: .Path { path: ".." } }]
+}

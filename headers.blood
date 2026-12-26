@@ -1,0 +1,297 @@
+namespace bitstream
+
+// The generated parameter sets describe progressive 8-bit 4:2:0 video with
+// limited-range BT.709 colours, one reference picture and no reordering.
+
+/// Width of `frame_num` in the generated H.264 parameter sets, in bits.
+pub const H264_FRAME_NUM_BITS: u32 = 8
+/// Width of `slice_pic_order_cnt_lsb` in the generated H.265 parameter sets, in bits.
+pub const H265_POC_BITS: u32 = 8
+
+/// The lowest H.264 level (`level_idc`) of the High profile that holds this stream, or the highest.
+pub fn h264_level(width: u32, height: u32, fps: u32, bitrate: u64) -> u32 {
+    let frame = ((width.to_u64() + 15) / 16) * ((height.to_u64() + 15) / 16)
+    // Table A-1: level_idc, MaxMBPS, MaxFS, MaxBR.
+    let table: [(u32, u64, u64, u64); 11] = [
+        (31, 108000, 3600, 14000), (32, 216000, 5120, 20000), (40, 245760, 8192, 20000),
+        (41, 245760, 8192, 50000), (42, 522240, 8704, 50000), (50, 589824, 22080, 135000),
+        (51, 983040, 36864, 240000), (52, 2073600, 36864, 240000), (60, 4177920, 139264, 240000),
+        (61, 8355840, 139264, 480000), (62, 16711680, 139264, 800000),
+    ]
+    for i in 0u64..11 {
+        let (level, macroblock_rate, size, bits) = table[i]
+        if frame <= size && frame * fps.to_u64() <= macroblock_rate && bitrate <= bits * 1250 { return level }
+    }
+    62
+}
+
+/// The lowest H.265 level and tier in the table for the coded dimensions,
+/// or the highest level and tier if none fits.
+pub fn h265_level(width: u32, height: u32, fps: u32, bitrate: u64) -> (u32, bool) {
+    let samples = width.to_u64() * height.to_u64()
+    // Tables A.8 and A.9: level, MaxLumaPs, MaxLumaSr, MaxBR of the main and of the high tier.
+    let table: [(u32, u64, u64, u64, u64); 9] = [
+        (93, 983040, 33177600, 10000, 0), (120, 2228224, 66846720, 12000, 30000),
+        (123, 2228224, 133693440, 20000, 50000), (150, 8912896, 267386880, 25000, 100000),
+        (153, 8912896, 534773760, 40000, 160000), (156, 8912896, 1069547520, 60000, 240000),
+        (180, 35651584, 1069547520, 60000, 240000), (183, 35651584, 2139095040, 120000, 480000),
+        (186, 35651584, 4278190080, 240000, 800000),
+    ]
+    for i in 0u64..9 {
+        let (level, size, sample_rate, main, high) = table[i]
+        if samples <= size && samples * fps.to_u64() <= sample_rate {
+            if bitrate <= main * 1000 { return (level, false) }
+            if bitrate <= high * 1000 { return (level, true) }
+        }
+    }
+    (186, true)
+}
+
+priv fn vui_colours(mut w: Writer) {
+    // video_signal_type_present_flag, video_format unspecified, limited range.
+    Writer.flag(mut w, true)
+    Writer.u(mut w, 3, 5)
+    Writer.flag(mut w, false)
+    // Primaries, transfer and matrix of BT.709.
+    Writer.flag(mut w, true)
+    Writer.u(mut w, 8, 1)
+    Writer.u(mut w, 8, 1)
+    Writer.u(mut w, 8, 1)
+}
+
+/// The reader accepts dimensions through 16384. Chroma samples cover 2 by 2 pixels.
+priv fn visible_size(width: u32, height: u32, level: u32) fails { Fault } {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || level == 0 || level > 255 {
+        fail Fault.Bad
+    }
+    if width > 16384 || height > 16384 { fail Fault.Unsupported }
+}
+
+/// H.264 SPS and PPS in Annex B format. The visible dimensions must be positive
+/// and even. Select Constrained Baseline with `constrained`, or High otherwise.
+pub fn h264_headers(width: u32, height: u32, level: u32, constrained: bool) -> Vec<u8> fails { Fault } {
+    visible_size(width, height, level)?
+    let width_mbs = (width + 15) / 16
+    let height_mbs = (height + 15) / 16
+    let w = Writer.new()
+    // Constrained baseline is profile 66 with the first two constraint flags (H.264 A.2.1.1).
+    Writer.u(mut w, 8, if constrained { 66 } else { 100 })
+    Writer.u(mut w, 8, if constrained { 0xc0 } else { 0 })
+    Writer.u(mut w, 8, level)
+    Writer.ue(mut w, 0)
+    if !constrained {
+        // 4:2:0, 8 bit, no lossless coding, no scaling matrices.
+        Writer.ue(mut w, 1)
+        Writer.ue(mut w, 0)
+        Writer.ue(mut w, 0)
+        Writer.flag(mut w, false)
+        Writer.flag(mut w, false)
+    }
+    Writer.ue(mut w, H264_FRAME_NUM_BITS - 4)
+    // Output order is decoding order.
+    Writer.ue(mut w, 2)
+    Writer.ue(mut w, 1)
+    Writer.flag(mut w, false)
+    Writer.ue(mut w, width_mbs - 1)
+    Writer.ue(mut w, height_mbs - 1)
+    // Frames only, direct 8x8 inference.
+    Writer.flag(mut w, true)
+    Writer.flag(mut w, true)
+    let right = (width_mbs * 16 - width) / 2
+    let bottom = (height_mbs * 16 - height) / 2
+    let cropped = right != 0 || bottom != 0
+    Writer.flag(mut w, cropped)
+    if cropped {
+        Writer.ue(mut w, 0)
+        Writer.ue(mut w, right)
+        Writer.ue(mut w, 0)
+        Writer.ue(mut w, bottom)
+    }
+    // VUI: no aspect ratio, no overscan.
+    Writer.flag(mut w, true)
+    Writer.flag(mut w, false)
+    Writer.flag(mut w, false)
+    vui_colours(mut w)
+    // No chroma location, timing, HRD parameters or picture structure.
+    for _ in 0..5 { Writer.flag(mut w, false) }
+    // Bitstream restriction: no reordering and one held picture.
+    Writer.flag(mut w, true)
+    Writer.flag(mut w, true)
+    Writer.ue(mut w, 0)
+    Writer.ue(mut w, 0)
+    Writer.ue(mut w, 15)
+    Writer.ue(mut w, 15)
+    Writer.ue(mut w, 0)
+    Writer.ue(mut w, 1)
+    let out = Writer.unit(mut w, b"\x67")
+
+    let p = Writer.new()
+    Writer.ue(mut p, 0)
+    Writer.ue(mut p, 0)
+    // CABAC unless constrained, no field order, one slice group, one reference by default, no weighting.
+    Writer.flag(mut p, !constrained)
+    Writer.flag(mut p, false)
+    Writer.ue(mut p, 0)
+    Writer.ue(mut p, 0)
+    Writer.ue(mut p, 0)
+    Writer.flag(mut p, false)
+    Writer.u(mut p, 2, 0)
+    Writer.se(mut p, 0)
+    Writer.se(mut p, 0)
+    Writer.se(mut p, 0)
+    // Deblocking control, no constrained intra, no redundant pictures.
+    Writer.flag(mut p, true)
+    Writer.flag(mut p, false)
+    Writer.flag(mut p, false)
+    if !constrained {
+        // 8x8 transform, no scaling matrices, the same quantiser offset for both colour planes.
+        Writer.flag(mut p, true)
+        Writer.flag(mut p, false)
+        Writer.se(mut p, 0)
+    }
+    let picture = Writer.unit(mut p, b"\x68")
+    out.push_bytes(picture)
+    out
+}
+
+priv fn main_profile(mut w: Writer, level: u32, high_tier: bool) {
+    Writer.u(mut w, 2, 0)
+    Writer.flag(mut w, high_tier)
+    // Main profile, which Main 10 decoders also accept.
+    Writer.u(mut w, 5, 1)
+    Writer.u(mut w, 32, 0x6000_0000)
+    // Progressive frames only.
+    Writer.flag(mut w, true)
+    Writer.flag(mut w, false)
+    Writer.flag(mut w, false)
+    Writer.flag(mut w, true)
+    Writer.u(mut w, 32, 0)
+    Writer.u(mut w, 12, 0)
+    Writer.u(mut w, 8, level)
+}
+
+/// The video, sequence and picture parameter set of an H.265 stream, in Annex B format. The coded
+/// size is a multiple of 8 and at least the shown size, which is even. Coding tree blocks are 64.
+pub fn h265_headers(width: u32, height: u32, coded_width: u32, coded_height: u32, level: u32, high_tier: bool)
+    -> Vec<u8> fails { Fault } {
+    visible_size(width, height, level)?
+    if coded_width < width || coded_height < height || coded_width % 8 != 0 || coded_height % 8 != 0 {
+        fail Fault.Bad
+    }
+    if coded_width > 16384 || coded_height > 16384 { fail Fault.Unsupported }
+    let v = Writer.new()
+    Writer.u(mut v, 4, 0)
+    Writer.flag(mut v, true)
+    Writer.flag(mut v, true)
+    Writer.u(mut v, 6, 0)
+    Writer.u(mut v, 3, 0)
+    Writer.flag(mut v, true)
+    Writer.u(mut v, 16, 0xffff)
+    main_profile(mut v, level, high_tier)
+    Writer.flag(mut v, true)
+    Writer.ue(mut v, 1)
+    Writer.ue(mut v, 0)
+    Writer.ue(mut v, 0)
+    Writer.u(mut v, 6, 0)
+    Writer.ue(mut v, 0)
+    // No timing, no extension.
+    Writer.flag(mut v, false)
+    Writer.flag(mut v, false)
+    let out = Writer.unit(mut v, b"\x40\x01")
+
+    let s = Writer.new()
+    Writer.u(mut s, 4, 0)
+    Writer.u(mut s, 3, 0)
+    Writer.flag(mut s, true)
+    main_profile(mut s, level, high_tier)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 1)
+    Writer.ue(mut s, coded_width)
+    Writer.ue(mut s, coded_height)
+    let right = (coded_width - width) / 2
+    let bottom = (coded_height - height) / 2
+    let cropped = right != 0 || bottom != 0
+    Writer.flag(mut s, cropped)
+    if cropped {
+        Writer.ue(mut s, 0)
+        Writer.ue(mut s, right)
+        Writer.ue(mut s, 0)
+        Writer.ue(mut s, bottom)
+    }
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, H265_POC_BITS - 4)
+    Writer.flag(mut s, true)
+    Writer.ue(mut s, 1)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    // Coding blocks of 8 to 64, transform blocks of 4 to 32, transform depth 0.
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 3)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 3)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    // No scaling lists; asymmetric partitions and sample adaptive offset; no PCM.
+    Writer.flag(mut s, false)
+    Writer.flag(mut s, true)
+    Writer.flag(mut s, true)
+    Writer.flag(mut s, false)
+    // No reference sets or long-term pictures here, no temporal motion vectors, strong smoothing.
+    Writer.ue(mut s, 0)
+    Writer.flag(mut s, false)
+    Writer.flag(mut s, false)
+    Writer.flag(mut s, true)
+    // VUI.
+    Writer.flag(mut s, true)
+    Writer.flag(mut s, false)
+    Writer.flag(mut s, false)
+    vui_colours(mut s)
+    // No chroma location, neutral chroma, field sequence, frame field info, window or timing.
+    for _ in 0..6 { Writer.flag(mut s, false) }
+    // Bitstream restriction.
+    Writer.flag(mut s, true)
+    Writer.flag(mut s, false)
+    Writer.flag(mut s, true)
+    Writer.flag(mut s, true)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 15)
+    Writer.ue(mut s, 15)
+    // No extension.
+    Writer.flag(mut s, false)
+    let sequence = Writer.unit(mut s, b"\x42\x01")
+    out.push_bytes(sequence)
+
+    let p = Writer.new()
+    Writer.ue(mut p, 0)
+    Writer.ue(mut p, 0)
+    Writer.flag(mut p, false)
+    Writer.flag(mut p, false)
+    Writer.u(mut p, 3, 0)
+    Writer.flag(mut p, false)
+    Writer.flag(mut p, false)
+    Writer.ue(mut p, 0)
+    Writer.ue(mut p, 0)
+    Writer.se(mut p, 0)
+    Writer.flag(mut p, false)
+    Writer.flag(mut p, false)
+    // The rate control may change the quantiser inside a picture.
+    Writer.flag(mut p, true)
+    Writer.ue(mut p, 0)
+    Writer.se(mut p, 0)
+    Writer.se(mut p, 0)
+    for _ in 0..6 { Writer.flag(mut p, false) }
+    // Filter across slices, no deblocking control, scaling lists or list changes.
+    Writer.flag(mut p, true)
+    Writer.flag(mut p, false)
+    Writer.flag(mut p, false)
+    Writer.flag(mut p, false)
+    Writer.ue(mut p, 0)
+    Writer.flag(mut p, false)
+    Writer.flag(mut p, false)
+    let picture = Writer.unit(mut p, b"\x44\x01")
+    out.push_bytes(picture)
+    out
+}

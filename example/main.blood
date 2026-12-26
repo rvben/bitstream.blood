@@ -1,0 +1,16 @@
+/// Read a keyframe header and a dependent picture from the same stream.
+namespace example
+
+fn main() needs { std.sys.Stdio } fails { bitstream.Fault, std.sys.IoError } {
+    // The parameter sets and start of each slice from a Linux encoder.
+    let first = b"\x00\x00\x00\x01\x67\x64\x00\x2a\xac\x2b\x40\x2b\x03\x0f\x37\x35\x01\x01\x01\x07\x84\x42\x35\x00\x00\x00\x01\x68\xee\x3c\x30\x00\x00\x00\x01\x65\x88\x80\x42\xff\xea\x08\x66"
+    let next = b"\x00\x00\x00\x01\x61\x9a\x02\x21\x0f\x01\x8f\xe8\x90\x7a"
+    let reader = bitstream.H264.new()
+    let frame = bitstream.H264.frame(mut reader, first)?
+    let delta = bitstream.H264.frame(mut reader, next)?
+    let index = delta.slices[0].list[0].to_u64()
+    if index >= delta.picture.reference_count.to_u64() { fail bitstream.Fault.NeedKeyframe }
+    let reference = delta.picture.references[index]
+    std.sys.Stdio.write_out("${frame.picture.width}x${frame.picture.height}, keyframe in slot ${frame.picture.slot}\n")?
+    std.sys.Stdio.write_out("Next picture uses slot ${reference.slot}\n")?
+}

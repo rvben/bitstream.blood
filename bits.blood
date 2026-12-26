@@ -1,0 +1,195 @@
+namespace bitstream
+
+/// Why a stream could not be used.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// The data breaks the syntax or contradicts itself.
+    Bad
+    /// Valid data that this decoder does not handle.
+    Unsupported
+    /// A picture that is needed is missing. Only a keyframe helps.
+    NeedKeyframe
+}
+
+/// Longest part of a unit that is read as a header. Slice data after it is left to the hardware.
+priv const HEADER_LIMIT: u64 = 65536
+
+/// Reads the bits of one unit, from the most significant bit on, without emulation prevention bytes.
+pub struct Bits {
+    priv data: Vec<u8>
+    /// The number of bytes of `data` that came before each removed emulation prevention byte.
+    priv removed: Vec<u64>
+    priv at: u64
+}
+
+/// The payload after the header of `skip` bytes. Only the first 65536 source bytes
+/// of the unit are available to the reader, including the header.
+pub fn Bits.of(unit: [u8], skip: u64) -> Bits {
+    let data: Vec<u8> = []
+    let removed: Vec<u64> = []
+    let zeros = 0u64
+    let end = std.num.min(unit.len(), HEADER_LIMIT)
+    let i = skip
+    while i < end {
+        let byte = unit[i]
+        if zeros >= 2 && byte == 3 {
+            removed.push(data.len())
+            zeros = 0
+        } else {
+            data.push(byte)
+            zeros = if byte == 0 { zeros + 1 } else { 0 }
+        }
+        i = i + 1
+    }
+    Bits { data, removed, at: 0 }
+}
+
+/// Bits read so far.
+pub fn Bits.position(r: Bits) -> u64 { r.at }
+
+/// Emulation prevention bytes that were removed before byte `end` of the payload.
+pub fn Bits.removed_before(r: Bits, end: u64) -> u64 {
+    let count = 0u64
+    for i in 0..r.removed.len() {
+        if r.removed[i] < end { count = count + 1 }
+    }
+    count
+}
+
+pub fn Bits.flag(mut r: Bits) -> bool fails { Fault } {
+    let index = r.at / 8
+    if index >= r.data.len() { fail Fault.Bad }
+    let shift = (7 - r.at % 8).to_u32()
+    let bit = (r.data[index].to_u32() >> shift) & 1
+    r.at = r.at + 1
+    bit == 1
+}
+
+/// An unsigned number of `count` bits, at most 32.
+pub fn Bits.u(mut r: Bits, count: u64) -> u32 fails { Fault } {
+    if count > 32 { fail Fault.Bad }
+    let value = 0u64
+    for _ in 0..count {
+        value = value * 2 + (if Bits.flag(mut r)? { 1u64 } else { 0u64 })
+    }
+    value.to_u32()
+}
+
+pub fn Bits.skip(mut r: Bits, count: u64) fails { Fault } {
+    if count > r.data.len() * 8 - r.at { fail Fault.Bad }
+    r.at = r.at + count
+}
+
+/// The signed minimum uses code number 2^32, one more than a u32 can store.
+priv fn Bits.golomb(mut r: Bits) -> u64 fails { Fault } {
+    let zeros = 0u64
+    while !Bits.flag(mut r)? {
+        zeros = zeros + 1
+        if zeros > 32 { fail Fault.Bad }
+    }
+    let rest = Bits.u(mut r, zeros)?.to_u64()
+    (1u64 << zeros.to_u32()) - 1 + rest
+}
+
+/// An unsigned Exp-Golomb code of at most `limit`.
+pub fn Bits.ue(mut r: Bits, limit: u32) -> u32 fails { Fault } {
+    let value = Bits.golomb(mut r)?
+    if value > limit.to_u64() { fail Fault.Bad }
+    value.to_u32()
+}
+
+/// A signed Exp-Golomb code between `low` and `high`.
+pub fn Bits.se(mut r: Bits, low: i32, high: i32) -> i32 fails { Fault } {
+    let code = Bits.golomb(mut r)?.to_i64()
+    let value = if code % 2 == 1 { (code + 1) / 2 } else { 0 - code / 2 }
+    if value < low.to_i64() || value > high.to_i64() { fail Fault.Bad }
+    value.to_i32()
+}
+
+/// Whether anything but the stop bit and zeros follows.
+pub fn Bits.more(r: Bits) -> bool {
+    let i = r.data.len()
+    while i > 0 {
+        i = i - 1
+        let byte = r.data[i].to_u32()
+        if byte != 0 {
+            let low = 0u64
+            while (byte >> low.to_u32()) & 1 == 0 { low = low + 1 }
+            return r.at < i * 8 + 7 - low
+        }
+    }
+    false
+}
+
+/// Writes the bits of one unit.
+pub struct Writer {
+    priv data: Vec<u8>
+    priv used: u32
+    priv last: u32
+}
+
+pub fn Writer.new() -> Writer {
+    let data: Vec<u8> = []
+    Writer { data, used: 0, last: 0 }
+}
+
+pub fn Writer.flag(mut w: Writer, value: bool) {
+    w.last = w.last * 2 + (if value { 1u32 } else { 0u32 })
+    w.used = w.used + 1
+    if w.used == 8 {
+        w.data.push(w.last.to_u8())
+        w.used = 0
+        w.last = 0
+    }
+}
+
+/// Writes the low `count` bits, most significant first. Use a width from 0 to 32.
+pub fn Writer.u(mut w: Writer, count: u32, value: u32) {
+    let i = count
+    while i > 0 {
+        i = i - 1
+        Writer.flag(mut w, (value >> i) & 1 == 1)
+    }
+}
+
+priv fn Writer.golomb(mut w: Writer, value: u64) {
+    let code = value + 1
+    let length = 0u32
+    while (code >> length) > 1 { length = length + 1 }
+    for _ in 0..length { Writer.flag(mut w, false) }
+    let i = length + 1
+    while i > 0 {
+        i = i - 1
+        Writer.flag(mut w, (code >> i) & 1 == 1)
+    }
+}
+
+pub fn Writer.ue(mut w: Writer, value: u32) { Writer.golomb(mut w, value.to_u64()) }
+
+pub fn Writer.se(mut w: Writer, value: i32) {
+    let wide = value.to_i64()
+    let code = if wide > 0 { 2 * wide - 1 } else { 0 - 2 * wide }
+    Writer.golomb(mut w, code.to_u64())
+}
+
+/// The finished unit in Annex B format: a start code, the header bytes and the payload with its stop
+/// bit and emulation prevention bytes. Leaves the writer empty for the next unit.
+pub fn Writer.unit(mut w: Writer, header: [u8]) -> Vec<u8> {
+    Writer.flag(mut w, true)
+    while w.used != 0 { Writer.flag(mut w, false) }
+    let out: Vec<u8> = []
+    out.push_bytes(b"\0\0\0\x01")
+    out.push_bytes(header)
+    let zeros = 0u64
+    for i in 0..w.data.len() {
+        let byte = w.data[i]
+        if zeros >= 2 && byte <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(byte)
+        zeros = if byte == 0 { zeros + 1 } else { 0 }
+    }
+    w.data.clear()
+    out
+}

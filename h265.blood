@@ -1,0 +1,977 @@
+namespace bitstream
+
+/// Reference picture flags (H.265).
+pub const REFERENCE_LONG_TERM: u32 = 1
+pub const REFERENCE_BEFORE: u32 = 2
+pub const REFERENCE_AFTER: u32 = 4
+pub const REFERENCE_LONG_TERM_CURRENT: u32 = 8
+
+/// A reference picture as the hardware needs to know it (H.265).
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Reference265 {
+    /// Which of the decoder's picture buffers holds it, 0 to 16.
+    pub slot: u32
+    pub poc: i32
+    /// `REFERENCE_*` flags. A picture with none of the last three is kept for later pictures.
+    pub flags: u32
+}
+
+/// Everything about one H.265 picture but its slices.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Picture265 {
+    /// The part of the coded picture that is shown. It starts at the top left corner.
+    pub width: u32
+    pub height: u32
+    pub coded_width: u32
+    pub coded_height: u32
+    pub max_dec_pic_buffering_minus1: u32
+    pub log2_min_cb_minus3: u32
+    pub log2_diff_cb: u32
+    pub log2_min_tb_minus2: u32
+    pub log2_diff_tb: u32
+    pub transform_depth_inter: u32
+    pub transform_depth_intra: u32
+    pub amp: u32
+    pub sao: u32
+    pub strong_intra_smoothing: u32
+    pub temporal_mvp: u32
+    pub long_term_present: u32
+    pub poc_lsb_bits_minus4: u32
+    pub short_term_sets: u32
+    pub long_term_in_sps: u32
+    pub dependent_slices_enabled: u32
+    pub output_flag_present: u32
+    pub extra_slice_header_bits: u32
+    pub sign_data_hiding: u32
+    pub cabac_init_present: u32
+    pub refs_l0_default_minus1: u32
+    pub refs_l1_default_minus1: u32
+    pub init_qp_minus26: i32
+    pub constrained_intra: u32
+    pub transform_skip: u32
+    pub cu_qp_delta: u32
+    pub cu_qp_delta_depth: u32
+    pub cb_qp_offset: i32
+    pub cr_qp_offset: i32
+    pub slice_chroma_offsets_present: u32
+    pub weighted_pred: u32
+    pub weighted_bipred: u32
+    pub transquant_bypass: u32
+    pub entropy_coding_sync: u32
+    pub loop_filter_across_slices: u32
+    pub deblocking_override_enabled: u32
+    pub deblocking_disabled: u32
+    pub beta_offset_div2: i32
+    pub tc_offset_div2: i32
+    pub lists_modification_present: u32
+    pub log2_parallel_merge_minus2: u32
+    pub header_extension_present: u32
+    /// Bits of the reference picture set in the slice headers, 0 if they take one of the SPS.
+    pub set_bits: u32
+    /// Entries of the SPS's set that the set in the slice headers was predicted from, 0 if from none.
+    pub set_source_deltas: u32
+    pub is_keyframe: u32
+    pub is_idr: u32
+    pub is_intra: u32
+    pub slot: u32
+    pub poc: i32
+    pub reference_count: u32
+    pub references: [Reference265; 15]
+    /// The pictures that this one builds on, as indices into `references` in the order of the set:
+    /// those shown before it, those shown after it and the long-term ones. The rest is `NO_REFERENCE`.
+    pub before: [u8; 8]
+    pub after: [u8; 8]
+    pub long: [u8; 8]
+}
+
+/// One slice of an H.265 picture.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Slice265 {
+    /// Where the unit lies in the frame, from its header on.
+    pub offset: u32
+    pub size: u32
+    /// Bytes from the unit header to the slice data, without emulation prevention bytes.
+    pub data_byte_offset: u32
+    pub emulation_bytes: u32
+    pub address: u32
+    pub slice_type: u32
+    pub sao_luma: u32
+    pub sao_chroma: u32
+    pub temporal_mvp: u32
+    pub mvd_l1_zero: u32
+    pub cabac_init: u32
+    pub deblocking_disabled: u32
+    pub collocated_from_l0: u32
+    pub loop_filter_across_slices: u32
+    pub collocated_index: u32
+    pub l0_size: u32
+    pub l1_size: u32
+    pub qp_delta: i32
+    pub cb_qp_offset: i32
+    pub cr_qp_offset: i32
+    pub beta_offset_div2: i32
+    pub tc_offset_div2: i32
+    pub five_minus_merge_candidates: u32
+    pub entry_points: u32
+    /// Reference picture lists as indices into the picture's `references`.
+    pub l0: [u8; 15]
+    pub l1: [u8; 15]
+}
+
+pub struct Frame265 {
+    pub keyframe: bool
+    pub picture: Picture265
+    pub slices: Vec<Slice265>
+}
+
+@derive(Copy, Eq)
+priv struct Delta {
+    poc: i32
+    used: bool
+}
+
+/// A short-term reference picture set: `negative` pictures before this one, then those after it.
+@derive(Eq)
+priv struct Set {
+    deltas: Vec<Delta>
+    negative: u64
+}
+
+@derive(Copy, Eq)
+priv struct LongTerm {
+    lsb: u32
+    used: bool
+}
+
+@derive(Eq)
+priv struct Sps265 {
+    width: u32
+    height: u32
+    coded_width: u32
+    coded_height: u32
+    ctbs: u32
+    poc_lsb_bits: u32
+    max_dec_pic_buffering_minus1: u32
+    log2_min_cb_minus3: u32
+    log2_diff_cb: u32
+    log2_min_tb_minus2: u32
+    log2_diff_tb: u32
+    transform_depth_inter: u32
+    transform_depth_intra: u32
+    amp: bool
+    sao: bool
+    sets: Vec<Set>
+    long_term_present: bool
+    long_term: Vec<LongTerm>
+    temporal_mvp: bool
+    strong_intra_smoothing: bool
+}
+
+@derive(Copy)
+priv struct Pps265 {
+    sps: u32
+    dependent_slices_enabled: bool
+    output_flag_present: bool
+    extra_slice_header_bits: u32
+    sign_data_hiding: bool
+    cabac_init_present: bool
+    refs_l0_default: u32
+    refs_l1_default: u32
+    init_qp: i32
+    constrained_intra: bool
+    transform_skip: bool
+    cu_qp_delta: bool
+    cu_qp_delta_depth: u32
+    cb_qp_offset: i32
+    cr_qp_offset: i32
+    slice_chroma_offsets_present: bool
+    weighted_pred: bool
+    weighted_bipred: bool
+    transquant_bypass: bool
+    entropy_coding_sync: bool
+    loop_filter_across_slices: bool
+    deblocking_override_enabled: bool
+    deblocking_disabled: bool
+    beta_offset: i32
+    tc_offset: i32
+    lists_modification_present: bool
+    log2_parallel_merge_minus2: u32
+    header_extension_present: bool
+}
+
+/// A long-term picture that a slice header names.
+@derive(Copy, Eq)
+priv struct Named {
+    lsb: u32
+    used: bool
+    msb_present: bool
+    msb_cycle: u32
+}
+
+priv struct Header265 {
+    first: bool
+    pps: u32
+    address: u32
+    slice_type: u32
+    poc_lsb: u32
+    set: Set
+    set_bits: u64
+    set_source_deltas: u64
+    long_term: Vec<Named>
+    temporal_mvp: bool
+    sao_luma: bool
+    sao_chroma: bool
+    l0_size: u32
+    l1_size: u32
+    entries_l0: Vec<u32>
+    entries_l1: Vec<u32>
+    mvd_l1_zero: bool
+    cabac_init: bool
+    collocated_from_l0: bool
+    collocated_index: u32
+    merge_candidates: u32
+    qp_delta: i32
+    cb_qp_offset: i32
+    cr_qp_offset: i32
+    deblocking_disabled: bool
+    beta_offset: i32
+    tc_offset: i32
+    loop_filter_across_slices: bool
+    entry_points: u32
+    data_byte_offset: u64
+    emulation_bytes: u64
+}
+
+@derive(Copy)
+priv struct Held265 {
+    slot: u32
+    poc: i32
+    long_term: bool
+}
+
+/// The state that H.265 decoding carries from picture to picture.
+pub struct H265 {
+    priv sps: Vec<Option<Sps265>>
+    priv pps: Vec<Option<Pps265>>
+    priv active: Option<Sps265>
+    priv held: Vec<Held265>
+    priv prev_poc_msb: i64
+    priv prev_poc_lsb: i64
+}
+
+pub fn H265.new() -> H265 {
+    let sps: Vec<Option<Sps265>> = []
+    for _ in 0u64..16 { sps.push(.None) }
+    let pps: Vec<Option<Pps265>> = []
+    for _ in 0u64..64 { pps.push(.None) }
+    let held: Vec<Held265> = []
+    H265 { sps, pps, active: .None, held, prev_poc_msb: 0, prev_poc_lsb: 0 }
+}
+
+/// Forgets the reference pictures, so that the next picture must be a keyframe. Parameter sets stay.
+pub fn H265.reset(mut d: H265) {
+    d.active = .None
+    d.held.clear()
+}
+
+/// The number of bits that hold values below `count`.
+priv fn bits_for(count: u64) -> u64 {
+    let bits = 0u64
+    while (1u64 << bits.to_u32()) < count { bits = bits + 1 }
+    bits
+}
+
+/// Reads over `profile_tier_level`. Returns whether the stream follows the Main profile.
+priv fn profile(mut r: Bits, sub_layers: u64) -> bool fails { Fault } {
+    Bits.skip(mut r, 3)?
+    let profile_idc = Bits.u(mut r, 5)?
+    let compatible = Bits.u(mut r, 32)?
+    Bits.skip(mut r, 56)?
+    let profile_present: Vec<bool> = []
+    let level_present: Vec<bool> = []
+    for _ in 0..sub_layers {
+        profile_present.push(Bits.flag(mut r)?)
+        level_present.push(Bits.flag(mut r)?)
+    }
+    if sub_layers > 0 { Bits.skip(mut r, (8 - sub_layers) * 2)? }
+    for i in 0..sub_layers {
+        if profile_present[i] { Bits.skip(mut r, 88)? }
+        if level_present[i] { Bits.skip(mut r, 8)? }
+    }
+    // Flag j of the compatibility flags is bit 31 - j. Main is profile 1.
+    profile_idc == 1 || (compatible >> 30) & 1 == 1
+}
+
+/// `st_ref_pic_set` number `index` (7.3.7 and 7.4.8), and how many entries the set has that it is
+/// predicted from.
+priv fn parse_set(mut r: Bits, sets: [Set], index: u64, in_slice: bool) -> (Set, u64) fails { Fault } {
+    let deltas: Vec<Delta> = []
+    let negative = 0u64
+    let source = 0u64
+    let predicted = if index != 0 { Bits.flag(mut r)? } else { false }
+    if predicted {
+        let back = if in_slice { Bits.ue(mut r, (index - 1).to_u32())?.to_u64() + 1 } else { 1u64 }
+        if back > index || index - back >= sets.len() { fail Fault.Bad }
+        let from = index - back
+        let sign = Bits.flag(mut r)?
+        let magnitude = Bits.ue(mut r, 32767)?.to_i64() + 1
+        let shift = if sign { 0 - magnitude } else { magnitude }
+        let count = sets[from].deltas.len()
+        source = count
+        let first = sets[from].negative
+        let used: Vec<bool> = []
+        let taken: Vec<bool> = []
+        for _ in 0..count + 1 {
+            let u = Bits.flag(mut r)?
+            used.push(u)
+            taken.push(if u { true } else { Bits.flag(mut r)? })
+        }
+        // Positions of the source set in the order that gives ascending distance on each side.
+        // `count` stands for the source picture itself.
+        let order: Vec<u64> = []
+        let i = count
+        while i > first { i = i - 1; order.push(i) }
+        order.push(count)
+        for k in 0..first { order.push(k) }
+        for n in 0..order.len() {
+            let j = order[n]
+            let poc = shift + (if j == count { 0i64 } else { sets[from].deltas[j].poc.to_i64() })
+            if poc < 0 && taken[j] { deltas.push(Delta { poc: to_i32(poc)?, used: used[j] }) }
+        }
+        negative = deltas.len()
+        let n = order.len()
+        while n > 0 {
+            n = n - 1
+            let j = order[n]
+            let poc = shift + (if j == count { 0i64 } else { sets[from].deltas[j].poc.to_i64() })
+            if poc > 0 && taken[j] { deltas.push(Delta { poc: to_i32(poc)?, used: used[j] }) }
+        }
+    } else {
+        let before = Bits.ue(mut r, 15)?.to_u64()
+        let after = Bits.ue(mut r, 15)?.to_u64()
+        if before + after > 15 { fail Fault.Bad }
+        let poc = 0i64
+        for _ in 0..before {
+            poc = poc - Bits.ue(mut r, 32767)?.to_i64() - 1
+            deltas.push(Delta { poc: to_i32(poc)?, used: Bits.flag(mut r)? })
+        }
+        negative = before
+        poc = 0
+        for _ in 0..after {
+            poc = poc + Bits.ue(mut r, 32767)?.to_i64() + 1
+            deltas.push(Delta { poc: to_i32(poc)?, used: Bits.flag(mut r)? })
+        }
+    }
+    if deltas.len() > 15 { fail Fault.Bad }
+    (Set { deltas, negative }, source)
+}
+
+priv fn parse_sps265(mut r: Bits) -> (u32, Sps265) fails { Fault } {
+    Bits.skip(mut r, 4)?
+    let sub_layers = Bits.u(mut r, 3)?.to_u64()
+    if sub_layers > 6 { fail Fault.Bad }
+    Bits.skip(mut r, 1)?
+    let main_profile = profile(mut r, sub_layers)?
+    let id = Bits.ue(mut r, 15)?
+    if Bits.ue(mut r, 3)? != 1 || !main_profile { fail Fault.Unsupported }
+    let coded_width = Bits.ue(mut r, 16384)?
+    let coded_height = Bits.ue(mut r, 16384)?
+    if coded_width == 0 || coded_height == 0 { fail Fault.Bad }
+    let width = coded_width
+    let height = coded_height
+    if Bits.flag(mut r)? {
+        // A picture that does not start at the top left corner of the coded one.
+        if Bits.ue(mut r, 8191)? != 0 { fail Fault.Unsupported }
+        let right = Bits.ue(mut r, 8191)? * 2
+        if Bits.ue(mut r, 8191)? != 0 { fail Fault.Unsupported }
+        let bottom = Bits.ue(mut r, 8191)? * 2
+        if right >= width || bottom >= height { fail Fault.Bad }
+        width = width - right
+        height = height - bottom
+    }
+    if Bits.ue(mut r, 8)? != 0 || Bits.ue(mut r, 8)? != 0 { fail Fault.Unsupported }
+    let poc_lsb_bits = Bits.ue(mut r, 12)? + 4
+    let all = Bits.flag(mut r)?
+    let max_dec_pic_buffering_minus1 = 0u32
+    for _ in (if all { 0u64 } else { sub_layers })..sub_layers + 1 {
+        max_dec_pic_buffering_minus1 = Bits.ue(mut r, 15)?
+        let _ = Bits.ue(mut r, 16)?
+        let _ = Bits.ue(mut r, 0xffff_fffe)?
+    }
+    let log2_min_cb_minus3 = Bits.ue(mut r, 3)?
+    let log2_diff_cb = Bits.ue(mut r, 3)?
+    let log2_min_tb_minus2 = Bits.ue(mut r, 3)?
+    let log2_diff_tb = Bits.ue(mut r, 3)?
+    let transform_depth_inter = Bits.ue(mut r, 4)?
+    let transform_depth_intra = Bits.ue(mut r, 4)?
+    let ctb_log2 = log2_min_cb_minus3 + 3 + log2_diff_cb
+    if ctb_log2 < 4 || ctb_log2 > 6 || log2_min_tb_minus2 + 2 >= log2_min_cb_minus3 + 3
+        || log2_min_tb_minus2 + 2 + log2_diff_tb > std.num.min(ctb_log2, 5u32) {
+        fail Fault.Bad
+    }
+    let min_cb = 1u32 << (log2_min_cb_minus3 + 3)
+    if coded_width % min_cb != 0 || coded_height % min_cb != 0 { fail Fault.Bad }
+    let ctb = 1u32 << ctb_log2
+    let ctbs = ((coded_width + ctb - 1) / ctb) * ((coded_height + ctb - 1) / ctb)
+    // Scaling lists.
+    if Bits.flag(mut r)? { fail Fault.Unsupported }
+    let amp = Bits.flag(mut r)?
+    let sao = Bits.flag(mut r)?
+    // PCM blocks.
+    if Bits.flag(mut r)? { fail Fault.Unsupported }
+    let count = Bits.ue(mut r, 64)?.to_u64()
+    let sets: Vec<Set> = []
+    for i in 0..count {
+        let (set, _) = parse_set(mut r, sets, i, false)?
+        sets.push(move set)
+    }
+    let long_term_present = Bits.flag(mut r)?
+    let long_term: Vec<LongTerm> = []
+    if long_term_present {
+        let entries = Bits.ue(mut r, 32)?
+        for _ in 0..entries {
+            long_term.push(LongTerm { lsb: Bits.u(mut r, poc_lsb_bits.to_u64())?, used: Bits.flag(mut r)? })
+        }
+    }
+    let temporal_mvp = Bits.flag(mut r)?
+    let strong_intra_smoothing = Bits.flag(mut r)?
+    // What follows (VUI and extensions) does not change how slices are read.
+    (id, Sps265 {
+        width, height, coded_width, coded_height, ctbs, poc_lsb_bits, max_dec_pic_buffering_minus1,
+        log2_min_cb_minus3, log2_diff_cb, log2_min_tb_minus2, log2_diff_tb, transform_depth_inter,
+        transform_depth_intra, amp, sao, sets, long_term_present, long_term, temporal_mvp,
+        strong_intra_smoothing,
+    })
+}
+
+priv fn parse_pps265(mut r: Bits) -> (u32, Pps265) fails { Fault } {
+    let id = Bits.ue(mut r, 63)?
+    let sps = Bits.ue(mut r, 15)?
+    let dependent_slices_enabled = Bits.flag(mut r)?
+    let output_flag_present = Bits.flag(mut r)?
+    let extra_slice_header_bits = Bits.u(mut r, 3)?
+    let sign_data_hiding = Bits.flag(mut r)?
+    let cabac_init_present = Bits.flag(mut r)?
+    let refs_l0_default = Bits.ue(mut r, 14)? + 1
+    let refs_l1_default = Bits.ue(mut r, 14)? + 1
+    let init_qp = Bits.se(mut r, -26, 25)?
+    let constrained_intra = Bits.flag(mut r)?
+    let transform_skip = Bits.flag(mut r)?
+    let cu_qp_delta = Bits.flag(mut r)?
+    let cu_qp_delta_depth = if cu_qp_delta { Bits.ue(mut r, 3)? } else { 0u32 }
+    let cb_qp_offset = Bits.se(mut r, -12, 12)?
+    let cr_qp_offset = Bits.se(mut r, -12, 12)?
+    let slice_chroma_offsets_present = Bits.flag(mut r)?
+    let weighted_pred = Bits.flag(mut r)?
+    let weighted_bipred = Bits.flag(mut r)?
+    let transquant_bypass = Bits.flag(mut r)?
+    let tiles = Bits.flag(mut r)?
+    let entropy_coding_sync = Bits.flag(mut r)?
+    if tiles { fail Fault.Unsupported }
+    let loop_filter_across_slices = Bits.flag(mut r)?
+    let deblocking_override_enabled = false
+    let deblocking_disabled = false
+    let beta_offset = 0i32
+    let tc_offset = 0i32
+    if Bits.flag(mut r)? {
+        deblocking_override_enabled = Bits.flag(mut r)?
+        deblocking_disabled = Bits.flag(mut r)?
+        if !deblocking_disabled {
+            beta_offset = Bits.se(mut r, -6, 6)?
+            tc_offset = Bits.se(mut r, -6, 6)?
+        }
+    }
+    // Scaling lists.
+    if Bits.flag(mut r)? { fail Fault.Unsupported }
+    let lists_modification_present = Bits.flag(mut r)?
+    let log2_parallel_merge_minus2 = Bits.ue(mut r, 4)?
+    let header_extension_present = Bits.flag(mut r)?
+    if Bits.flag(mut r)? {
+        // Range and screen content extensions change the slice syntax.
+        let range = Bits.flag(mut r)?
+        Bits.skip(mut r, 2)?
+        let screen = Bits.flag(mut r)?
+        if range || screen { fail Fault.Unsupported }
+    }
+    (id, Pps265 {
+        sps, dependent_slices_enabled, output_flag_present, extra_slice_header_bits, sign_data_hiding,
+        cabac_init_present, refs_l0_default, refs_l1_default, init_qp, constrained_intra, transform_skip,
+        cu_qp_delta, cu_qp_delta_depth, cb_qp_offset, cr_qp_offset, slice_chroma_offsets_present,
+        weighted_pred, weighted_bipred, transquant_bypass, entropy_coding_sync, loop_filter_across_slices,
+        deblocking_override_enabled, deblocking_disabled, beta_offset, tc_offset,
+        lists_modification_present, log2_parallel_merge_minus2, header_extension_present,
+    })
+}
+
+/// A set that was never received means that the stream was joined after its keyframe.
+priv fn H265.pps_of(d: H265, id: u32) -> Pps265 fails { Fault } {
+    match d.pps[id.to_u64()] {
+        .Some(p) => p,
+        .None => fail Fault.NeedKeyframe,
+    }
+}
+
+priv fn H265.sps_of(d: H265, id: u32) -> Sps265 fails { Fault } {
+    match d.sps[id.to_u64()] {
+        .Some(s) => s.clone(),
+        .None => fail Fault.NeedKeyframe,
+    }
+}
+
+priv fn H265.header(d: H265, mut r: Bits, kind: u8) -> Header265 fails { Fault } {
+    let first = Bits.flag(mut r)?
+    if kind >= 16 && kind <= 23 { Bits.skip(mut r, 1)? }
+    let pps_id = Bits.ue(mut r, 63)?
+    let pps = H265.pps_of(d, pps_id)?
+    let sps = H265.sps_of(d, pps.sps)?
+    let address = 0u32
+    if !first {
+        // A segment that borrows the header of the one before it.
+        if pps.dependent_slices_enabled && Bits.flag(mut r)? { fail Fault.Unsupported }
+        address = Bits.u(mut r, bits_for(sps.ctbs.to_u64()))?
+        if address >= sps.ctbs { fail Fault.Bad }
+    }
+    Bits.skip(mut r, pps.extra_slice_header_bits.to_u64())?
+    let slice_type = Bits.ue(mut r, 2)?
+    if pps.output_flag_present { Bits.skip(mut r, 1)? }
+    let poc_lsb = 0u32
+    let no_deltas: Vec<Delta> = []
+    let set = Set { deltas: no_deltas, negative: 0 }
+    let set_bits = 0u64
+    let set_source_deltas = 0u64
+    let long_term: Vec<Named> = []
+    let temporal_mvp = false
+    let idr = kind == 19 || kind == 20
+    if !idr {
+        poc_lsb = Bits.u(mut r, sps.poc_lsb_bits.to_u64())?
+        if !Bits.flag(mut r)? {
+            let start = Bits.position(r)
+            let (own, source) = parse_set(mut r, sps.sets, sps.sets.len(), true)?
+            set = own
+            set_source_deltas = source
+            set_bits = Bits.position(r) - start
+        } else {
+            let index = Bits.u(mut r, bits_for(sps.sets.len()))?.to_u64()
+            if index >= sps.sets.len() { fail Fault.Bad }
+            set = sps.sets[index].clone()
+        }
+        if sps.long_term_present {
+            let listed = sps.long_term.len()
+            let from_sps = if listed > 0 { Bits.ue(mut r, listed.to_u32())?.to_u64() } else { 0u64 }
+            let own = Bits.ue(mut r, 15)?.to_u64()
+            if from_sps + own > 15 { fail Fault.Bad }
+            let cycle = 0u64
+            for i in 0..from_sps + own {
+                let lsb = 0u32
+                let used = false
+                if i < from_sps {
+                    let index = Bits.u(mut r, bits_for(listed))?.to_u64()
+                    if index >= listed { fail Fault.Bad }
+                    lsb = sps.long_term[index].lsb
+                    used = sps.long_term[index].used
+                } else {
+                    lsb = Bits.u(mut r, sps.poc_lsb_bits.to_u64())?
+                    used = Bits.flag(mut r)?
+                }
+                let msb_present = Bits.flag(mut r)?
+                let delta = if msb_present { Bits.ue(mut r, 1048575)?.to_u64() } else { 0u64 }
+                cycle = if i == 0 || i == from_sps { delta } else { cycle + delta }
+                if cycle > 16777215 { fail Fault.Bad }
+                long_term.push(Named { lsb, used, msb_present, msb_cycle: cycle.to_u32() })
+            }
+        }
+        if sps.temporal_mvp { temporal_mvp = Bits.flag(mut r)? }
+    }
+    let sao_luma = false
+    let sao_chroma = false
+    if sps.sao {
+        sao_luma = Bits.flag(mut r)?
+        sao_chroma = Bits.flag(mut r)?
+    }
+    let l0_size = 0u32
+    let l1_size = 0u32
+    let entries_l0: Vec<u32> = []
+    let entries_l1: Vec<u32> = []
+    let mvd_l1_zero = false
+    let cabac_init = false
+    let collocated_from_l0 = true
+    let collocated_index = if temporal_mvp { 0u32 } else { 255u32 }
+    let merge_candidates = 0u32
+    let b = slice_type == 0
+    if slice_type != 2 {
+        l0_size = pps.refs_l0_default
+        if b { l1_size = pps.refs_l1_default }
+        if Bits.flag(mut r)? {
+            l0_size = Bits.ue(mut r, 14)? + 1
+            if b { l1_size = Bits.ue(mut r, 14)? + 1 }
+        }
+        let total = 0u64
+        for i in 0..set.deltas.len() {
+            if set.deltas[i].used { total = total + 1 }
+        }
+        for i in 0..long_term.len() {
+            if long_term[i].used { total = total + 1 }
+        }
+        if total == 0 { fail Fault.Bad }
+        if pps.lists_modification_present && total > 1 {
+            let width = bits_for(total)
+            if Bits.flag(mut r)? {
+                for _ in 0..l0_size { entries_l0.push(Bits.u(mut r, width)?) }
+            }
+            if b && Bits.flag(mut r)? {
+                for _ in 0..l1_size { entries_l1.push(Bits.u(mut r, width)?) }
+            }
+        }
+        if b { mvd_l1_zero = Bits.flag(mut r)? }
+        if pps.cabac_init_present { cabac_init = Bits.flag(mut r)? }
+        if temporal_mvp {
+            if b { collocated_from_l0 = Bits.flag(mut r)? }
+            let size = if collocated_from_l0 { l0_size } else { l1_size }
+            if size > 1 { collocated_index = Bits.ue(mut r, size - 1)? }
+        }
+        // Weighted prediction.
+        if (pps.weighted_pred && !b) || (pps.weighted_bipred && b) { fail Fault.Unsupported }
+        merge_candidates = Bits.ue(mut r, 4)?
+    }
+    let qp_delta = Bits.se(mut r, -87, 87)?
+    let cb_qp_offset = 0i32
+    let cr_qp_offset = 0i32
+    if pps.slice_chroma_offsets_present {
+        cb_qp_offset = Bits.se(mut r, -12, 12)?
+        cr_qp_offset = Bits.se(mut r, -12, 12)?
+    }
+    let deblocking_disabled = pps.deblocking_disabled
+    let beta_offset = pps.beta_offset
+    let tc_offset = pps.tc_offset
+    if pps.deblocking_override_enabled && Bits.flag(mut r)? {
+        deblocking_disabled = Bits.flag(mut r)?
+        if !deblocking_disabled {
+            beta_offset = Bits.se(mut r, -6, 6)?
+            tc_offset = Bits.se(mut r, -6, 6)?
+        }
+    }
+    let loop_filter_across_slices = pps.loop_filter_across_slices
+    if pps.loop_filter_across_slices && (sao_luma || sao_chroma || !deblocking_disabled) {
+        loop_filter_across_slices = Bits.flag(mut r)?
+    }
+    let entry_points = 0u32
+    if pps.entropy_coding_sync {
+        entry_points = Bits.ue(mut r, 4096)?
+        if entry_points > 0 {
+            let width = Bits.ue(mut r, 31)?.to_u64() + 1
+            Bits.skip(mut r, width * entry_points.to_u64())?
+        }
+    }
+    if pps.header_extension_present {
+        let length = Bits.ue(mut r, 256)?.to_u64()
+        Bits.skip(mut r, length * 8)?
+    }
+    if !Bits.flag(mut r)? { fail Fault.Bad }
+    while Bits.position(r) % 8 != 0 { Bits.skip(mut r, 1)? }
+    let header_bytes = Bits.position(r) / 8
+    Header265 {
+        first, pps: pps_id, address, slice_type, poc_lsb, set, set_bits, set_source_deltas, long_term, temporal_mvp,
+        sao_luma, sao_chroma, l0_size, l1_size, entries_l0, entries_l1, mvd_l1_zero, cabac_init, collocated_from_l0,
+        collocated_index, merge_candidates, qp_delta, cb_qp_offset, cr_qp_offset, deblocking_disabled,
+        beta_offset, tc_offset, loop_filter_across_slices, entry_points,
+        data_byte_offset: 2 + header_bytes, emulation_bytes: Bits.removed_before(r, header_bytes),
+    }
+}
+
+/// The current reference pictures of a picture, as indices into the held pictures.
+priv struct Current {
+    before: Vec<u8>
+    after: Vec<u8>
+    long: Vec<u8>
+}
+
+/// Applies the reference picture set (8.3.2): pictures that it does not name are dropped, and every
+/// picture that the current one builds on must be there.
+priv fn H265.apply(mut d: H265, header: Header265, poc: i64, lsb_bits: u32) -> (Vec<u32>, Current)
+    fails { Fault } {
+    let max = 1i64 << lsb_bits.to_i64()
+    // For each held picture its REFERENCE_* flags, or `unnamed`.
+    let unnamed = 16u32
+    let flags: Vec<u32> = []
+    for _ in 0..d.held.len() { flags.push(unnamed) }
+
+    // Long-term pictures are chosen first, from all held pictures.
+    let long: Vec<u8> = []
+    for n in 0..header.long_term.len() {
+        let named = header.long_term[n]
+        let found: Option<u64> = .None
+        for i in 0..d.held.len() {
+            let held = d.held[i].poc.to_i64()
+            let matches = if named.msb_present {
+                held == poc - named.msb_cycle.to_i64() * max - modulo(poc, max) + named.lsb.to_i64()
+            } else {
+                modulo(held, max) == named.lsb.to_i64()
+            }
+            if matches && flags[i] == unnamed { found = .Some(i) }
+        }
+        if found is .Some(i) {
+            d.held[i] = Held265 { long_term: true, ..d.held[i] }
+            flags[i] = REFERENCE_LONG_TERM
+            if named.used {
+                flags[i] = REFERENCE_LONG_TERM + REFERENCE_LONG_TERM_CURRENT
+                long.push(i.to_u8())
+            }
+        } else if named.used {
+            fail Fault.NeedKeyframe
+        }
+    }
+
+    let before: Vec<u8> = []
+    let after: Vec<u8> = []
+    for n in 0..header.set.deltas.len() {
+        let delta = header.set.deltas[n]
+        let wanted = poc + delta.poc.to_i64()
+        let found: Option<u64> = .None
+        for i in 0..d.held.len() {
+            if !d.held[i].long_term && d.held[i].poc.to_i64() == wanted && flags[i] == unnamed {
+                found = .Some(i)
+            }
+        }
+        if found is .Some(i) {
+            flags[i] = 0
+            if delta.used && n < header.set.negative {
+                flags[i] = REFERENCE_BEFORE
+                before.push(i.to_u8())
+            } else if delta.used {
+                flags[i] = REFERENCE_AFTER
+                after.push(i.to_u8())
+            }
+        } else if delta.used {
+            fail Fault.NeedKeyframe
+        }
+    }
+
+    // Drop the unnamed pictures and renumber the lists.
+    let kept: Vec<Held265> = []
+    let kept_flags: Vec<u32> = []
+    let moved: Vec<u8> = []
+    for i in 0..d.held.len() {
+        moved.push(kept.len().to_u8())
+        if flags[i] != unnamed {
+            kept.push(d.held[i])
+            kept_flags.push(flags[i])
+        }
+    }
+    d.held = kept
+    // The most pictures that one may build on (A.4.1).
+    if before.len() + after.len() + long.len() > 8 { fail Fault.Bad }
+    for index in mut before { index = moved[index.to_u64()] }
+    for index in mut after { index = moved[index.to_u64()] }
+    for index in mut long { index = moved[index.to_u64()] }
+    (kept_flags, Current { before, after, long })
+}
+
+/// One part of a reference picture set, filled up with `NO_REFERENCE`.
+priv fn part265(pictures: [u8]) -> [u8; 8] {
+    let out = [NO_REFERENCE; 8]
+    for i in 0..pictures.len() { out[i] = pictures[i] }
+    out
+}
+
+priv fn modulo(value: i64, divisor: i64) -> i64 {
+    let rest = value % divisor
+    if rest < 0 { rest + divisor } else { rest }
+}
+
+/// A reference picture list (8.3.4): the current pictures repeated until the list is full.
+priv fn list265(first: [u8], second: [u8], long: [u8], size: u32, entries: [u32]) -> [u8; 15] fails { Fault } {
+    let out = [NO_REFERENCE; 15]
+    if size == 0 { return out }
+    let pool: Vec<u8> = []
+    pool.push_bytes(first)
+    pool.push_bytes(second)
+    pool.push_bytes(long)
+    if pool.is_empty() { fail Fault.Bad }
+    if size > 15 { fail Fault.Bad }
+    for i in 0..size.to_u64() {
+        let at = if entries.is_empty() { i } else { entries[i].to_u64() }
+        // An entry counts in the full temporary list, which repeats the pool.
+        if !entries.is_empty() && at >= pool.len() { fail Fault.Bad }
+        out[i] = pool[at % pool.len()]
+    }
+    out
+}
+
+/// Reads one frame in Annex B format: the parameter sets it carries and the slices of one picture.
+pub fn H265.frame(mut d: H265, data: [u8]) -> Frame265 fails { Fault } {
+    // Slice offsets are 32-bit byte positions in the original input.
+    if data.len() > 0xffff_ffff { fail Fault.Unsupported }
+    let found = units(data)?
+    let slices: Vec<Slice265> = []
+    let headers: Vec<Header265> = []
+    let kind_of_picture = 0u8
+    let temporal_id = 0u8
+    for n in 0..found.len() {
+        let unit = found[n]
+        let start = unit.offset
+        let bytes = data[start..start + unit.size]
+        if bytes.len() < 2 || bytes[0] >= 128 { fail Fault.Bad }
+        let kind = bytes[0] >> 1
+        // Only the base layer.
+        if (bytes[0] & 1) != 0 || bytes[1] >> 3 != 0 { continue }
+        if bytes[1] & 7 == 0 { fail Fault.Bad }
+        // The VPS, SPS and PPS of the next picture must not change this one.
+        if !headers.is_empty() && kind >= 32 && kind <= 34 { fail Fault.Bad }
+        if kind == 33 {
+            let r = Bits.of(bytes, 2)
+            let (id, sps) = parse_sps265(mut r)?
+            d.sps[id.to_u64()] = .Some(move sps)
+        } else if kind == 34 {
+            let r = Bits.of(bytes, 2)
+            let (id, pps) = parse_pps265(mut r)?
+            d.pps[id.to_u64()] = .Some(pps)
+        } else if kind < 32 {
+            // Reserved picture types, and pictures that refer to ones before a random access point.
+            if (kind >= 10 && kind <= 15) || kind >= 22 || kind == 8 || kind == 9 { fail Fault.Unsupported }
+            let r = Bits.of(bytes, 2)
+            let header = H265.header(d, mut r, kind)?
+            if headers.is_empty() {
+                if !header.first { fail Fault.Bad }
+                kind_of_picture = kind
+                temporal_id = (bytes[1] & 7) - 1
+            } else {
+                // Every slice belongs to the same picture, in order.
+                let last = headers.len() - 1
+                if header.first || kind != kind_of_picture || header.pps != headers[0].pps
+                    || header.poc_lsb != headers[0].poc_lsb || header.address <= headers[last].address
+                    || header.set != headers[0].set || header.long_term != headers[0].long_term {
+                    fail Fault.Bad
+                }
+            }
+            if slices.len() == MAX_SLICES { fail Fault.Unsupported }
+            slices.push(Slice265 {
+                offset: unit.offset.to_u32(), size: unit.size.to_u32(),
+                data_byte_offset: header.data_byte_offset.to_u32(),
+                emulation_bytes: header.emulation_bytes.to_u32(), address: header.address,
+                slice_type: header.slice_type, sao_luma: flag_of(header.sao_luma),
+                sao_chroma: flag_of(header.sao_chroma), temporal_mvp: flag_of(header.temporal_mvp),
+                mvd_l1_zero: flag_of(header.mvd_l1_zero), cabac_init: flag_of(header.cabac_init),
+                deblocking_disabled: flag_of(header.deblocking_disabled),
+                collocated_from_l0: flag_of(header.collocated_from_l0),
+                loop_filter_across_slices: flag_of(header.loop_filter_across_slices),
+                collocated_index: header.collocated_index, l0_size: header.l0_size, l1_size: header.l1_size,
+                qp_delta: header.qp_delta, cb_qp_offset: header.cb_qp_offset,
+                cr_qp_offset: header.cr_qp_offset, beta_offset_div2: header.beta_offset,
+                tc_offset_div2: header.tc_offset, five_minus_merge_candidates: header.merge_candidates,
+                entry_points: header.entry_points, l0: [NO_REFERENCE; 15], l1: [NO_REFERENCE; 15],
+            })
+            headers.push(move header)
+        }
+    }
+    if headers.is_empty() { fail Fault.Bad }
+    H265.picture(mut d, headers, move slices, kind_of_picture, temporal_id)?
+}
+
+priv fn H265.picture(mut d: H265, headers: [Header265], move slices: Vec<Slice265>, kind: u8,
+    temporal_id: u8) -> Frame265 fails { Fault } {
+    let pps = H265.pps_of(d, headers[0].pps)?
+    let sps = H265.sps_of(d, pps.sps)?
+    let idr = kind == 19 || kind == 20
+    let irap = kind >= 16 && kind <= 21
+    // A CRA picture after others continues their picture order count.
+    let starts = idr || (kind >= 16 && kind <= 18) || (kind == 21 && d.active is .None)
+    if starts {
+        d.held.clear()
+        d.active = .Some(sps.clone())
+    } else {
+        let same = match d.active { .Some(a) => a == sps, .None => false }
+        if !same { fail Fault.NeedKeyframe }
+    }
+
+    // Picture order count (8.3.1).
+    let max = 1i64 << sps.poc_lsb_bits.to_i64()
+    let lsb = headers[0].poc_lsb.to_i64()
+    let msb = 0i64
+    if !starts {
+        msb = d.prev_poc_msb
+        if lsb < d.prev_poc_lsb && d.prev_poc_lsb - lsb >= max / 2 {
+            msb = d.prev_poc_msb + max
+        } else if lsb > d.prev_poc_lsb && lsb - d.prev_poc_lsb > max / 2 {
+            msb = d.prev_poc_msb - max
+        }
+    }
+    let poc = msb + lsb
+    let poc32 = to_i32(poc)?
+
+    let (flags, current) = H265.apply(mut d, headers[0], poc, sps.poc_lsb_bits)?
+    if d.held.len() > 15 { fail Fault.Bad }
+
+    let slot = 0u32
+    loop {
+        let used = false
+        for i in 0..d.held.len() {
+            if d.held[i].slot == slot { used = true }
+        }
+        if !used { break }
+        slot = slot + 1
+    }
+
+    let none = Reference265 { slot: 0, poc: 0, flags: 0 }
+    let references = [none; 15]
+    for i in 0..d.held.len() {
+        references[i] = Reference265 { slot: d.held[i].slot, poc: d.held[i].poc, flags: flags[i] }
+    }
+    let intra = true
+    for s in 0..slices.len() {
+        let kind_of_slice = headers[s].slice_type
+        if kind_of_slice == 2 { continue }
+        intra = false
+        // A B slice is decoded only when both lists look back, so that nothing is out of order.
+        if kind_of_slice == 0 && !current.after.is_empty() { fail Fault.Unsupported }
+        let l0 = list265(current.before, current.after, current.long, headers[s].l0_size,
+            headers[s].entries_l0)?
+        let l1 = list265(current.after, current.before, current.long, headers[s].l1_size,
+            headers[s].entries_l1)?
+        let slice = slices[s]
+        slices[s] = Slice265 { l0, l1, ..slice }
+    }
+
+    let picture = Picture265 {
+        width: sps.width, height: sps.height, coded_width: sps.coded_width, coded_height: sps.coded_height,
+        max_dec_pic_buffering_minus1: sps.max_dec_pic_buffering_minus1,
+        log2_min_cb_minus3: sps.log2_min_cb_minus3, log2_diff_cb: sps.log2_diff_cb,
+        log2_min_tb_minus2: sps.log2_min_tb_minus2, log2_diff_tb: sps.log2_diff_tb,
+        transform_depth_inter: sps.transform_depth_inter, transform_depth_intra: sps.transform_depth_intra,
+        amp: flag_of(sps.amp), sao: flag_of(sps.sao),
+        strong_intra_smoothing: flag_of(sps.strong_intra_smoothing), temporal_mvp: flag_of(sps.temporal_mvp),
+        long_term_present: flag_of(sps.long_term_present), poc_lsb_bits_minus4: sps.poc_lsb_bits - 4,
+        short_term_sets: sps.sets.len().to_u32(), long_term_in_sps: sps.long_term.len().to_u32(),
+        dependent_slices_enabled: flag_of(pps.dependent_slices_enabled),
+        output_flag_present: flag_of(pps.output_flag_present),
+        extra_slice_header_bits: pps.extra_slice_header_bits,
+        sign_data_hiding: flag_of(pps.sign_data_hiding), cabac_init_present: flag_of(pps.cabac_init_present),
+        refs_l0_default_minus1: pps.refs_l0_default - 1, refs_l1_default_minus1: pps.refs_l1_default - 1,
+        init_qp_minus26: pps.init_qp, constrained_intra: flag_of(pps.constrained_intra),
+        transform_skip: flag_of(pps.transform_skip), cu_qp_delta: flag_of(pps.cu_qp_delta),
+        cu_qp_delta_depth: pps.cu_qp_delta_depth, cb_qp_offset: pps.cb_qp_offset,
+        cr_qp_offset: pps.cr_qp_offset,
+        slice_chroma_offsets_present: flag_of(pps.slice_chroma_offsets_present),
+        weighted_pred: flag_of(pps.weighted_pred), weighted_bipred: flag_of(pps.weighted_bipred),
+        transquant_bypass: flag_of(pps.transquant_bypass),
+        entropy_coding_sync: flag_of(pps.entropy_coding_sync),
+        loop_filter_across_slices: flag_of(pps.loop_filter_across_slices),
+        deblocking_override_enabled: flag_of(pps.deblocking_override_enabled),
+        deblocking_disabled: flag_of(pps.deblocking_disabled), beta_offset_div2: pps.beta_offset,
+        tc_offset_div2: pps.tc_offset, lists_modification_present: flag_of(pps.lists_modification_present),
+        log2_parallel_merge_minus2: pps.log2_parallel_merge_minus2,
+        header_extension_present: flag_of(pps.header_extension_present),
+        set_bits: headers[0].set_bits.to_u32(), set_source_deltas: headers[0].set_source_deltas.to_u32(),
+        is_keyframe: flag_of(irap), is_idr: flag_of(idr), is_intra: flag_of(intra), slot, poc: poc32,
+        reference_count: d.held.len().to_u32(), references, before: part265(current.before),
+        after: part265(current.after), long: part265(current.long),
+    }
+
+    d.held.push(Held265 { slot, poc: poc32, long_term: false })
+    // The next picture counts from this one, unless others may be decoded without it.
+    let droppable = kind < 16 && kind % 2 == 0
+    if temporal_id == 0 && !droppable && !(kind >= 6 && kind <= 9) {
+        d.prev_poc_msb = msb
+        d.prev_poc_lsb = lsb
+    }
+    Frame265 { keyframe: irap, picture, slices }
+}

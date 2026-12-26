@@ -1,0 +1,25 @@
+/// Write length-prefixed parameter sets to the independent Core Media test.
+namespace samples
+
+priv fn emit(data: [u8]) needs { std.sys.Stdio } fails { bitstream.Fault, std.sys.IoError } {
+    let units = bitstream.units(data)?
+    let packet = std.bytes.Bytes.new()
+    for unit in units {
+        packet.push_u32_be(unit.size.to_u32())
+        packet.push_bytes(data[unit.offset..unit.offset + unit.size])
+    }
+    std.sys.Stdio.write_out(packet.view_of())?
+}
+
+fn main() needs { std.sys.Stdio } fails { bitstream.Fault, std.sys.IoError } {
+    let sizes: [(u32, u32); 4] = [(640, 480), (1366, 766), (1920, 1080), (3840, 2160)]
+    for (width, height) in sizes {
+        let level = bitstream.h264_level(width, height, 30, 4_000_000)
+        emit(bitstream.h264_headers(width, height, level, true)?)?
+        emit(bitstream.h264_headers(width, height, level, false)?)?
+        let coded_width = (width + 63) / 64 * 64
+        let coded_height = (height + 15) / 16 * 16
+        let (hevc, high) = bitstream.h265_level(coded_width, coded_height, 30, 4_000_000)
+        emit(bitstream.h265_headers(width, height, coded_width, coded_height, hevc, high)?)?
+    }
+}

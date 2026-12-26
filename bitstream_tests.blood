@@ -1,0 +1,571 @@
+namespace bitstream
+
+priv fn joined(first: [u8], second: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(first)
+    out.push_bytes(second)
+    out
+}
+
+/// An H.264 slice for the parameter sets from `h264_headers`.
+priv fn slice264(idr: bool, frame_num: u32, first_mb: u32) -> Vec<u8> {
+    let w = Writer.new()
+    Writer.ue(mut w, first_mb)
+    Writer.ue(mut w, if idr { 7 } else { 5 })
+    Writer.ue(mut w, 0)
+    Writer.u(mut w, H264_FRAME_NUM_BITS, frame_num)
+    if idr {
+        Writer.ue(mut w, 0)
+        Writer.u(mut w, 2, 0)
+    } else {
+        // No count override, no list changes, sliding window, cabac_init_idc.
+        Writer.u(mut w, 3, 0)
+        Writer.ue(mut w, 0)
+    }
+    Writer.se(mut w, 3)
+    Writer.ue(mut w, 0)
+    Writer.se(mut w, 0)
+    Writer.se(mut w, 0)
+    let out = Writer.unit(mut w, if idr { b"\x65" } else { b"\x41" })
+    out.push_bytes(b"\x55\x55")
+    out
+}
+
+/// An H.265 slice that refers to the picture `back` places earlier.
+priv fn slice265(idr: bool, lsb: u32, back: u32) -> Vec<u8> {
+    let w = Writer.new()
+    Writer.flag(mut w, true)
+    if idr { Writer.flag(mut w, false) }
+    Writer.ue(mut w, 0)
+    Writer.ue(mut w, if idr { 2 } else { 1 })
+    if !idr {
+        Writer.u(mut w, H265_POC_BITS, lsb)
+        Writer.flag(mut w, false)
+        Writer.ue(mut w, 1)
+        Writer.ue(mut w, 0)
+        Writer.ue(mut w, back - 1)
+        Writer.flag(mut w, true)
+    }
+    Writer.flag(mut w, true)
+    Writer.flag(mut w, true)
+    if !idr {
+        Writer.flag(mut w, false)
+        Writer.ue(mut w, 0)
+    }
+    Writer.se(mut w, -2)
+    Writer.flag(mut w, true)
+    let out = Writer.unit(mut w, if idr { b"\x26\x01" } else { b"\x02\x01" })
+    out.push_bytes(b"\x55\x55")
+    out
+}
+
+priv fn keyframe264() -> Vec<u8> fails { Fault } {
+    let headers = h264_headers(1920, 1080, h264_level(1920, 1080, 60, 20_000_000), false)?
+    let slice = slice264(true, 0, 0)
+    joined(headers, slice)
+}
+
+priv fn keyframe265() -> Vec<u8> fails { Fault } {
+    let headers = h265_headers(1920, 1080, 1920, 1088, 123, false)?
+    let slice = slice265(true, 0, 0)
+    joined(headers, slice)
+}
+
+test "exp golomb codes read back what was written" {
+    let w = Writer.new()
+    let values: Vec<i32> = [0, 1, -1, 2, -2, 255, -256, 100000, -100000]
+    for i in 0..values.len() { Writer.se(mut w, values[i]) }
+    Writer.ue(mut w, 0xffff_fffe)
+    Writer.u(mut w, 32, 0xdead_beef)
+    let unit = Writer.unit(mut w, b"\x06")
+    let r = Bits.of(unit[4..unit.len()], 1)
+    for i in 0..values.len() { assert(Bits.se(mut r, -200000, 200000)? == values[i]) }
+    assert(Bits.ue(mut r, 0xffff_fffe)? == 0xffff_fffe)
+    assert(Bits.u(mut r, 32)? == 0xdead_beef)
+    assert(!Bits.more(r))
+}
+
+test "the largest unsigned Exp-Golomb value fits exactly" {
+    let w = Writer.new()
+    Writer.ue(mut w, 0xffff_ffff)
+    let unit = Writer.unit(mut w, b"\x06")
+    let r = Bits.of(unit, 5)
+    assert(Bits.ue(mut r, 0xffff_ffff)? == 0xffff_ffff)
+    assert(Bits.position(r) == 65 && !Bits.more(r))
+    let limited = Bits.of(unit, 5)
+    let result = try Bits.ue(mut limited, 0xffff_fffe)
+    assert(result is .Err(Fault.Bad))
+}
+
+test "both signed Exp-Golomb endpoints fit without wrapping" {
+    let low: i32 = -2147483648
+    let high: i32 = 2147483647
+    let w = Writer.new()
+    Writer.se(mut w, low)
+    Writer.se(mut w, high)
+    let unit = Writer.unit(mut w, b"\x06")
+    let r = Bits.of(unit, 5)
+    assert(Bits.se(mut r, low, high)? == low)
+    assert(Bits.position(r) == 65)
+    assert(Bits.se(mut r, low, high)? == high)
+    assert(!Bits.more(r))
+    let unsigned = Bits.of(unit, 5)
+    let result = try Bits.ue(mut unsigned, 0xffff_ffff)
+    assert(result is .Err(Fault.Bad))
+}
+
+test "finishing a unit leaves the writer ready for a separate payload" {
+    let w = Writer.new()
+    Writer.u(mut w, 3, 5)
+    let first = Writer.unit(mut w, b"\x09")
+    Writer.u(mut w, 3, 1)
+    let next = Writer.unit(mut w, b"\x09")
+    assert(first == b"\0\0\0\x01\x09\xb0".to_vec())
+    assert(next == b"\0\0\0\x01\x09\x30".to_vec())
+}
+
+test "emulation prevention keeps start codes out of a unit" {
+    let w = Writer.new()
+    for _ in 0..12 { Writer.u(mut w, 8, 0) }
+    Writer.u(mut w, 8, 1)
+    let unit = Writer.unit(mut w, b"\x06")
+    let found = units(unit)?
+    assert(found.len() == 1 && found[0].offset == 4 && found[0].size == unit.len() - 4)
+    let r = Bits.of(unit[4..unit.len()], 1)
+    for _ in 0..12 { assert(Bits.u(mut r, 8)? == 0) }
+    assert(Bits.u(mut r, 8)? == 1)
+    assert(Bits.removed_before(r, 12) == 5 && Bits.removed_before(r, 13) == 6)
+}
+
+test "units are split at start codes of three and four bytes" {
+    let found = units(b"\0\0\0\x01\x09\x10\0\0\x01\x67\x42\0\0\0\0\x01\x68")?
+    assert(found.len() == 3)
+    assert(found[0] == Unit { offset: 4, size: 2 })
+    assert(found[1] == Unit { offset: 9, size: 2 })
+    assert(found[2] == Unit { offset: 16, size: 1 })
+    assert(units(b"")?.is_empty())
+    let junk = try units(b"\x12\0\0\x01\x09")
+    assert(junk is .Err(_))
+}
+
+test "a frame permits 1024 units and refuses a further nonempty unit" {
+    let data: Vec<u8> = []
+    for _ in 0..1024 { data.push_bytes(b"\0\0\x01\x09\x10") }
+    data.push_bytes(b"\0\0\x01\0\0")
+    assert(units(data)?.len() == 1024)
+    data.push_bytes(b"\0\0\x01\x09\x10")
+    let extra = try units(data)
+    assert(extra is .Err(Fault.Bad))
+}
+
+test "H.264 parameter sets after slices cannot resize the picture" {
+    let d = H264.new()
+    let tail = h264_headers(640, 480, 31, false)?
+    let mixed = try H264.frame(mut d, joined(keyframe264()?, tail))
+    assert(mixed is .Err(Fault.Bad))
+    assert(H264.frame(mut d, keyframe264()?)?.picture.width == 1920)
+}
+
+test "H.265 parameter sets after slices cannot resize the picture" {
+    let d = H265.new()
+    let tail = h265_headers(640, 480, 640, 480, 93, false)?
+    let mixed = try H265.frame(mut d, joined(keyframe265()?, tail))
+    assert(mixed is .Err(Fault.Bad))
+    assert(H265.frame(mut d, keyframe265()?)?.picture.width == 1920)
+}
+
+test "levels follow size, rate and bit rate" {
+    assert(h264_level(1280, 720, 30, 10_000_000) == 31)
+    assert(h264_level(1920, 1080, 60, 20_000_000) == 42)
+    assert(h264_level(3840, 2160, 60, 40_000_000) == 52)
+    assert(h265_level(1920, 1080, 60, 10_000_000) == (123, false))
+    assert(h265_level(3840, 2160, 60, 30_000_000) == (153, false))
+    assert(h265_level(3840, 2160, 60, 100_000_000) == (153, true))
+    assert(h265_level(1408, 720, 30, 5_000_000) == (120, false))
+}
+
+test "dimensions beyond the level tables saturate without overflowing the sample rate" {
+    assert(h264_level(0xffff_ffff, 0xffff_ffff, 1000, 1_000_000) == 62)
+    assert(h265_level(0xffff_ffff, 0xffff_ffff, 30, 1_000_000) == (186, true))
+}
+
+test "the header writers refuse unrepresentable sizes before computing cropping" {
+    assert((try h264_headers(0, 480, 31, false)) is .Err(Fault.Bad))
+    assert((try h264_headers(639, 480, 31, false)) is .Err(Fault.Bad))
+    assert((try h264_headers(640, 480, 256, false)) is .Err(Fault.Bad))
+    assert((try h264_headers(0xffff_fffe, 480, 31, false)) is .Err(Fault.Unsupported))
+    assert((try h265_headers(640, 480, 600, 480, 93, false)) is .Err(Fault.Bad))
+    assert((try h265_headers(640, 480, 641, 480, 93, false)) is .Err(Fault.Bad))
+    assert((try h265_headers(640, 479, 640, 480, 93, false)) is .Err(Fault.Bad))
+    assert((try h265_headers(640, 480, 640, 16392, 93, false)) is .Err(Fault.Unsupported))
+}
+
+test "the generated headers preserve the visible area inside a larger coded picture" {
+    let a = H264.new()
+    let avc = h264_headers(1366, 766, 40, false)?
+    let one = H264.frame(mut a, joined(avc, slice264(true, 0, 0)))?
+    assert(one.picture.width == 1366 && one.picture.height == 766)
+    let h = H265.new()
+    let hevc = h265_headers(1366, 766, 1408, 768, 120, false)?
+    let two = H265.frame(mut h, joined(hevc, slice265(true, 0, 0)))?
+    assert(two.picture.width == 1366 && two.picture.height == 766)
+    assert(two.picture.coded_width == 1408 && two.picture.coded_height == 768)
+}
+
+test "an H.264 keyframe is read with the parameters that were written" {
+    let d = H264.new()
+    let data = keyframe264()?
+    let frame = H264.frame(mut d, data)?
+    let p = frame.picture
+    assert(frame.keyframe && frame.slices.len() == 1)
+    assert(p.width == 1920 && p.height == 1080 && p.width_mbs == 120 && p.height_mbs == 68)
+    assert(p.profile_idc == 100 && p.max_num_ref_frames == 1 && p.poc_type == 2)
+    assert(p.entropy_coding == 1 && p.transform_8x8 == 1 && p.reference_count == 0 && p.is_reference == 1)
+    assert(p.refs_default_minus1 == 0)
+    let slice = frame.slices[0]
+    assert(slice.slice_type == 2 && slice.qp_delta == 3)
+    // The offsets name the unit in the frame, and its slice data follows the header.
+    assert(data[slice.offset.to_u64()] == 0x65)
+    assert((slice.offset + slice.size).to_u64() == data.len())
+    assert(slice.data_bit_offset > 8 && slice.data_bit_offset.to_u64() < (slice.size.to_u64() - 2) * 8)
+}
+
+test "H.264 pictures refer to the one before, and a lost one needs a keyframe" {
+    let d = H264.new()
+    let _ = H264.frame(mut d, keyframe264()?)?
+    let last_slot = 0u32
+    // Far enough for `frame_num` to wrap around.
+    for n in 1u32..600 {
+        let frame = H264.frame(mut d, slice264(false, n % 256, 0))?
+        let p = frame.picture
+        assert(!frame.keyframe && p.reference_count == 1)
+        assert(p.references[0].slot == last_slot && p.references[0].frame_index == (n - 1) % 256)
+        assert(p.slot != last_slot && p.top == n.to_i32() * 2)
+        assert(frame.slices[0].list[0] == 0 && frame.slices[0].list[1] == NO_REFERENCE)
+        last_slot = p.slot
+    }
+    let skipped = try H264.frame(mut d, slice264(false, 602 % 256, 0))
+    assert(skipped is .Err(Fault.NeedKeyframe))
+    let frame = H264.frame(mut d, keyframe264()?)?
+    assert(frame.keyframe && frame.picture.reference_count == 0)
+}
+
+test "an H.264 stream must start with a keyframe" {
+    let d = H264.new()
+    let headers = h264_headers(640, 480, 31, false)?
+    let delta = joined(headers, slice264(false, 1, 0))
+    let early = try H264.frame(mut d, delta)
+    assert(early is .Err(Fault.NeedKeyframe))
+    let again = try H264.frame(mut d, delta)
+    assert(again is .Err(Fault.NeedKeyframe))
+    // Without parameter sets there is nothing to read a slice with.
+    let fresh = H264.new()
+    let unknown = try H264.frame(mut fresh, slice264(true, 0, 0))
+    assert(unknown is .Err(Fault.NeedKeyframe))
+}
+
+test "constrained baseline parameter sets carry neither CABAC nor the parts of the high profile" {
+    let headers = h264_headers(640, 480, 31, true)?
+    assert(headers[4] == 0x67 && headers[5] == 66 && headers[6] == 0xc0)
+    let d = H264.new()
+    let _ = H264.frame(mut d, joined(headers, slice264(true, 0, 0)))?
+    let picture = H264.frame(mut d, joined(headers, slice264(true, 0, 0)))?.picture
+    assert(picture.profile_idc == 66 && picture.entropy_coding == 0 && picture.transform_8x8 == 0)
+}
+
+test "several slices form one picture, in order" {
+    let d = H264.new()
+    let headers = h264_headers(640, 480, 31, false)?
+    let first = joined(headers, slice264(true, 0, 0))
+    let two = joined(first, slice264(true, 0, 600))
+    let frame = H264.frame(mut d, two)?
+    assert(frame.slices.len() == 2 && frame.slices[1].first_mb == 600)
+    let repeated = joined(first, slice264(true, 0, 0))
+    let twice = try H264.frame(mut d, repeated)
+    assert(twice is .Err(Fault.Bad))
+    let outside = try H264.frame(mut d, joined(first, slice264(true, 0, 1200)))
+    assert(outside is .Err(Fault.Bad))
+}
+
+test "an H.265 keyframe is read with the parameters that were written" {
+    let d = H265.new()
+    let data = keyframe265()?
+    let frame = H265.frame(mut d, data)?
+    let p = frame.picture
+    assert(frame.keyframe && frame.slices.len() == 1)
+    assert(p.width == 1920 && p.height == 1080 && p.coded_width == 1920 && p.coded_height == 1088)
+    assert(p.log2_diff_cb == 3 && p.log2_diff_tb == 3 && p.sao == 1 && p.cu_qp_delta == 1)
+    assert(p.is_idr == 1 && p.is_intra == 1 && p.reference_count == 0 && p.poc == 0)
+    let slice = frame.slices[0]
+    assert(slice.slice_type == 2 && slice.qp_delta == -2 && slice.sao_luma == 1)
+    assert(data[slice.offset.to_u64()] == 0x26)
+    // The last two bytes are slice data.
+    assert(slice.data_byte_offset + 2 == slice.size && slice.emulation_bytes == 0)
+}
+
+test "H.265 pictures refer to the one before, and a lost one needs a keyframe" {
+    let d = H265.new()
+    let _ = H265.frame(mut d, keyframe265()?)?
+    let last_slot = 0u32
+    for n in 1u32..600 {
+        let frame = H265.frame(mut d, slice265(false, n % 256, 1))?
+        let p = frame.picture
+        assert(p.poc == n.to_i32() && p.reference_count == 1 && p.slot != last_slot)
+        assert(p.references[0].slot == last_slot && p.references[0].poc == n.to_i32() - 1)
+        assert(p.references[0].flags == REFERENCE_BEFORE && p.set_bits > 0 && p.set_source_deltas == 0)
+        assert(p.before[0] == 0 && p.before[1] == NO_REFERENCE && p.after[0] == NO_REFERENCE)
+        assert(p.long[0] == NO_REFERENCE)
+        assert(frame.slices[0].l0[0] == 0 && frame.slices[0].l0[1] == NO_REFERENCE)
+        last_slot = p.slot
+    }
+    let skipped = try H265.frame(mut d, slice265(false, 601 % 256, 1))
+    assert(skipped is .Err(Fault.NeedKeyframe))
+    let frame = H265.frame(mut d, keyframe265()?)?
+    assert(frame.keyframe && frame.picture.poc == 0)
+}
+
+/// The start of an H.265 slice that is no keyframe, up to its reference picture set.
+priv fn slice265_start(mut w: Writer, lsb: u32) {
+    Writer.flag(mut w, true)
+    Writer.ue(mut w, 0)
+    Writer.ue(mut w, 1)
+    Writer.u(mut w, H265_POC_BITS, lsb)
+}
+
+/// The rest of that slice.
+priv fn slice265_end(mut w: Writer) -> Vec<u8> {
+    Writer.flag(mut w, true)
+    Writer.flag(mut w, true)
+    Writer.flag(mut w, false)
+    Writer.ue(mut w, 0)
+    Writer.se(mut w, -2)
+    Writer.flag(mut w, true)
+    let out = Writer.unit(mut w, b"\x02\x01")
+    out.push_bytes(b"\x55\x55")
+    out
+}
+
+/// A slice that builds on the `count` pictures before it.
+priv fn slice265_on(lsb: u32, count: u32) -> Vec<u8> {
+    let w = Writer.new()
+    slice265_start(mut w, lsb)
+    Writer.flag(mut w, false)
+    Writer.ue(mut w, count)
+    Writer.ue(mut w, 0)
+    for _ in 0..count {
+        Writer.ue(mut w, 0)
+        Writer.flag(mut w, true)
+    }
+    slice265_end(mut w)
+}
+
+/// An H.265 sequence of 640 x 480 with one reference picture set: the two pictures before.
+priv fn sequence265_with_set() -> Vec<u8> {
+    let s = Writer.new()
+    Writer.u(mut s, 8, 1)
+    // Main profile.
+    Writer.u(mut s, 8, 1)
+    Writer.u(mut s, 32, 0x6000_0000)
+    Writer.u(mut s, 32, 0)
+    Writer.u(mut s, 24, 93)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 1)
+    Writer.ue(mut s, 640)
+    Writer.ue(mut s, 480)
+    Writer.flag(mut s, false)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, H265_POC_BITS - 4)
+    Writer.flag(mut s, true)
+    Writer.ue(mut s, 4)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 3)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 3)
+    Writer.ue(mut s, 0)
+    Writer.ue(mut s, 0)
+    // No scaling lists; asymmetric partitions and sample adaptive offset; no PCM.
+    Writer.flag(mut s, false)
+    Writer.flag(mut s, true)
+    Writer.flag(mut s, true)
+    Writer.flag(mut s, false)
+    Writer.ue(mut s, 1)
+    Writer.ue(mut s, 2)
+    Writer.ue(mut s, 0)
+    for _ in 0..2 {
+        Writer.ue(mut s, 0)
+        Writer.flag(mut s, true)
+    }
+    // No long-term pictures, temporal motion vectors, strong smoothing, VUI or extension.
+    for _ in 0..5 { Writer.flag(mut s, false) }
+    Writer.unit(mut s, b"\x42\x01")
+}
+
+test "an H.265 reference set predicted from one of the sequence is read, and named in its order" {
+    let d = H265.new()
+    // Its own sequence takes the place of the one that `keyframe265` starts with.
+    let headers = joined(keyframe265()?, b"")
+    let found = units(headers)?
+    let last = found.len() - 1
+    let start = joined(headers[0..found[last].offset - 4], sequence265_with_set())
+    let first = H265.frame(mut d, joined(start, slice265(true, 0, 0)))?
+    assert(first.picture.width == 640 && first.picture.short_term_sets == 1)
+
+    // Picture 1 has one set of its own, which does not follow the one of the sequence.
+    let w = Writer.new()
+    slice265_start(mut w, 1)
+    Writer.flag(mut w, false)
+    Writer.flag(mut w, false)
+    Writer.ue(mut w, 1)
+    Writer.ue(mut w, 0)
+    Writer.ue(mut w, 0)
+    Writer.flag(mut w, true)
+    let one = H265.frame(mut d, slice265_end(mut w))?
+    assert(one.picture.reference_count == 1 && one.picture.set_source_deltas == 0 && one.picture.set_bits > 0)
+
+    // Picture 2 takes the set of the sequence.
+    let w2 = Writer.new()
+    slice265_start(mut w2, 2)
+    Writer.flag(mut w2, true)
+    let two = H265.frame(mut d, slice265_end(mut w2))?
+    assert(two.picture.reference_count == 2 && two.picture.set_source_deltas == 0 && two.picture.set_bits == 0)
+    assert(two.picture.before[0] == 1 && two.picture.before[1] == 0 && two.picture.before[2] == NO_REFERENCE)
+
+    // Picture 3 predicts its set from that one, moved back by one picture: 2, 1 and 0.
+    let w3 = Writer.new()
+    slice265_start(mut w3, 3)
+    Writer.flag(mut w3, false)
+    Writer.flag(mut w3, true)
+    Writer.ue(mut w3, 0)
+    Writer.flag(mut w3, true)
+    Writer.ue(mut w3, 0)
+    for _ in 0..3 { Writer.flag(mut w3, true) }
+    let p = H265.frame(mut d, slice265_end(mut w3))?.picture
+    assert(p.reference_count == 3 && p.set_source_deltas == 2 && p.set_bits == 7)
+    // The newest picture comes first, although it was kept last.
+    for i in 0..3 {
+        let named = p.references[p.before[i].to_u64()]
+        assert(named.poc == 2 - i.to_i32() && named.flags == REFERENCE_BEFORE)
+    }
+    assert(p.before[3] == NO_REFERENCE && p.after[0] == NO_REFERENCE && p.long[0] == NO_REFERENCE)
+}
+
+test "an H.265 picture builds on eight others at most" {
+    let d = H265.new()
+    let _ = H265.frame(mut d, keyframe265()?)?
+    for n in 1u32..9 {
+        let p = H265.frame(mut d, slice265_on(n, n))?.picture
+        assert(p.reference_count == n && p.before[n.to_u64() - 1] == 0)
+        assert(n == 8 || p.before[n.to_u64()] == NO_REFERENCE)
+    }
+    let nine = try H265.frame(mut d, slice265_on(9, 9))
+    assert(nine is .Err(Fault.Bad))
+}
+
+test "an H.265 stream must start with a keyframe" {
+    let d = H265.new()
+    let delta = joined(h265_headers(640, 480, 640, 480, 93, false)?, slice265(false, 1, 1))
+    let early = try H265.frame(mut d, delta)
+    assert(early is .Err(Fault.NeedKeyframe))
+    // Without parameter sets there is nothing to read a slice with.
+    let fresh = H265.new()
+    let unknown = try H265.frame(mut fresh, slice265(true, 0, 0))
+    assert(unknown is .Err(Fault.NeedKeyframe))
+}
+
+/// Random bytes, or a good frame with some bytes changed or cut off.
+priv fn damaged(mut t: std.Tape, good: [u8]) -> Vec<u8> {
+    if t.pick(8) == 0 { return t.bytes(400) }
+    let data = good.to_vec()
+    for _ in 0..1 + t.pick(8) {
+        let at = t.pick(data.len())
+        let change = t.pick(3)
+        if change == 0 {
+            data[at] = t.pick(256).to_u8()
+        } else if change == 1 {
+            data[at] = 0
+        } else {
+            data[at] = 255
+        }
+    }
+    if t.pick(4) == 0 { data.truncate(t.pick(data.len())) }
+    data
+}
+
+/// A good frame, mostly with damage.
+priv fn input(mut t: std.Tape, good: [u8]) -> Vec<u8> {
+    if t.pick(3) == 0 { return good.to_vec() }
+    damaged(mut t, good)
+}
+
+priv fn within264(frame: Frame264, size: u64) -> bool {
+    let fine = frame.picture.reference_count <= 16 && frame.picture.slot <= 16
+    for i in 0..frame.slices.len() {
+        let slice = frame.slices[i]
+        if slice.offset.to_u64() + slice.size.to_u64() > size { fine = false }
+        for k in 0..32 {
+            if slice.list[k] != NO_REFERENCE && slice.list[k].to_u32() >= frame.picture.reference_count {
+                fine = false
+            }
+        }
+    }
+    fine
+}
+
+priv fn within265(frame: Frame265, size: u64) -> bool {
+    let fine = frame.picture.reference_count <= 15 && frame.picture.slot <= 16
+    for k in 0..8 {
+        let named = [frame.picture.before[k], frame.picture.after[k], frame.picture.long[k]]
+        for i in 0..3 {
+            if named[i] != NO_REFERENCE && named[i].to_u32() >= frame.picture.reference_count { fine = false }
+        }
+    }
+    for i in 0..frame.slices.len() {
+        let slice = frame.slices[i]
+        if slice.offset.to_u64() + slice.size.to_u64() > size { fine = false }
+        if slice.data_byte_offset > slice.size { fine = false }
+        for k in 0..15 {
+            if slice.l0[k] != NO_REFERENCE && slice.l0[k].to_u32() >= frame.picture.reference_count {
+                fine = false
+            }
+            if slice.l1[k] != NO_REFERENCE && slice.l1[k].to_u32() >= frame.picture.reference_count {
+                fine = false
+            }
+        }
+    }
+    fine
+}
+
+test "damaged H.264 never traps and never points outside" (seed: u64, mut t: std.Tape) {
+    let d = H264.new()
+    let key = keyframe264()?
+    let delta = slice264(false, 1, 0)
+    let ok = true
+    for _ in 0..1 + t.pick(6) {
+        let data = if t.bool() { input(mut t, key) } else { input(mut t, delta) }
+        let read = try H264.frame(mut d, data)
+        match read {
+            .Ok(f) => if !within264(f, data.len()) { ok = false },
+            .Err(_) => {},
+        }
+    }
+    assert(ok)
+}
+
+test "damaged H.265 never traps and never points outside" (seed: u64, mut t: std.Tape) {
+    let d = H265.new()
+    let key = keyframe265()?
+    let delta = slice265(false, 1, 1)
+    let ok = true
+    for _ in 0..1 + t.pick(6) {
+        let data = if t.bool() { input(mut t, key) } else { input(mut t, delta) }
+        let read = try H265.frame(mut d, data)
+        match read {
+            .Ok(f) => if !within265(f, data.len()) { ok = false },
+            .Err(_) => {},
+        }
+    }
+    assert(ok)
+}

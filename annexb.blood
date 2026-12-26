@@ -1,0 +1,48 @@
+namespace bitstream
+
+/// Most units in one frame.
+priv const MAX_UNITS: u64 = 1024
+
+/// A unit in a frame, from its header on, without start code and trailing zeros.
+@derive(Copy, Eq, Show)
+pub struct Unit {
+    pub offset: u64
+    pub size: u64
+}
+
+/// The position of the next `00 00 01` from `from` on, or the length of `data`.
+priv fn start_code(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 3 <= data.len() {
+        if data[i + 2] > 1 {
+            i = i + 3
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            return i
+        } else {
+            i = i + 1
+        }
+    }
+    data.len()
+}
+
+/// The units of a frame in Annex B format.
+pub fn units(data: [u8]) -> Vec<Unit> fails { Fault } {
+    let found: Vec<Unit> = []
+    let at = start_code(data, 0)
+    // Only zeros may come before the first start code.
+    for i in 0..at {
+        if data[i] != 0 { fail Fault.Bad }
+    }
+    while at < data.len() {
+        let start = at + 3
+        let next = start_code(data, start)
+        let end = next
+        while end > start && data[end - 1] == 0 { end = end - 1 }
+        if end > start {
+            if found.len() == MAX_UNITS { fail Fault.Bad }
+            found.push(Unit { offset: start, size: end - start })
+        }
+        at = next
+    }
+    found
+}

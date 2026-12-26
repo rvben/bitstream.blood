@@ -1,0 +1,753 @@
+namespace bitstream
+
+/// Most slices in one picture, in H.264 and in H.265.
+pub const MAX_SLICES: u64 = 512
+
+/// An index into the reference pictures that names none.
+pub const NO_REFERENCE: u8 = 255
+
+/// A reference picture as the hardware needs to know it (H.264).
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Reference264 {
+    /// Which of the decoder's picture buffers holds it, 0 to 16.
+    pub slot: u32
+    /// `frame_num`, or the long-term frame index.
+    pub frame_index: u32
+    pub long_term: u32
+    pub top: i32
+    pub bottom: i32
+}
+
+/// Everything about one H.264 picture but its slices.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Picture264 {
+    /// The part of the coded picture that is shown. It starts at the top left corner.
+    pub width: u32
+    pub height: u32
+    pub width_mbs: u32
+    pub height_mbs: u32
+    pub profile_idc: u32
+    pub max_num_ref_frames: u32
+    pub frame_num_bits_minus4: u32
+    pub poc_type: u32
+    pub poc_lsb_bits_minus4: u32
+    pub delta_poc_always_zero: u32
+    pub direct_8x8: u32
+    pub gaps_allowed: u32
+    pub pic_init_qp_minus26: i32
+    pub pic_init_qs_minus26: i32
+    pub chroma_qp_offset: i32
+    pub second_chroma_qp_offset: i32
+    pub entropy_coding: u32
+    pub bottom_field_poc_present: u32
+    pub transform_8x8: u32
+    pub constrained_intra: u32
+    pub deblocking_control_present: u32
+    /// Entries of list 0 in a slice that does not state their number.
+    pub refs_default_minus1: u32
+    pub is_reference: u32
+    pub frame_num: u32
+    pub slot: u32
+    pub top: i32
+    pub bottom: i32
+    pub reference_count: u32
+    pub references: [Reference264; 16]
+}
+
+/// One slice of an H.264 picture.
+@repr(C) @derive(Copy, Eq, Show)
+pub struct Slice264 {
+    /// Where the unit lies in the frame, from its header byte on.
+    pub offset: u32
+    pub size: u32
+    /// Bits from the header byte to the slice data, without emulation prevention bytes.
+    pub data_bit_offset: u32
+    pub first_mb: u32
+    pub slice_type: u32
+    /// Number of entries of `list` in use.
+    pub list_size: u32
+    pub cabac_init_idc: u32
+    pub qp_delta: i32
+    pub disable_deblocking: u32
+    pub alpha_offset: i32
+    pub beta_offset: i32
+    /// Reference picture list 0 as indices into the picture's `references`.
+    pub list: [u8; 32]
+}
+
+pub struct Frame264 {
+    pub keyframe: bool
+    pub picture: Picture264
+    pub slices: Vec<Slice264>
+}
+
+@derive(Eq)
+priv struct Sps264 {
+    profile_idc: u32
+    frame_num_bits: u32
+    poc_type: u32
+    poc_lsb_bits: u32
+    delta_poc_always_zero: bool
+    offset_for_non_ref: i32
+    offset_top_to_bottom: i32
+    cycle: Vec<i32>
+    max_num_ref_frames: u32
+    gaps_allowed: bool
+    width_mbs: u32
+    height_mbs: u32
+    width: u32
+    height: u32
+    direct_8x8: bool
+}
+
+@derive(Copy, Eq)
+priv struct Pps264 {
+    sps: u32
+    entropy_coding: bool
+    bottom_field_poc_present: bool
+    default_refs: u32
+    weighted_pred: bool
+    pic_init_qp: i32
+    pic_init_qs: i32
+    chroma_qp_offset: i32
+    second_chroma_qp_offset: i32
+    deblocking_control_present: bool
+    constrained_intra: bool
+    transform_8x8: bool
+}
+
+/// A reference list modification: the operation and its number.
+@derive(Copy)
+priv struct Change {
+    op: u32
+    value: u32
+}
+
+/// A memory management control operation.
+@derive(Copy)
+priv struct Mmco {
+    op: u32
+    difference: u32
+    long_term: u32
+}
+
+priv struct Header264 {
+    first_mb: u32
+    slice_type: u32
+    pps: u32
+    frame_num: u32
+    idr_id: u32
+    poc_lsb: u32
+    delta_bottom: i32
+    delta_poc0: i32
+    delta_poc1: i32
+    refs: u32
+    changes: Vec<Change>
+    long_term_reference: bool
+    adaptive: bool
+    operations: Vec<Mmco>
+    cabac_init_idc: u32
+    qp_delta: i32
+    disable_deblocking: u32
+    alpha_offset: i32
+    beta_offset: i32
+    data_bit_offset: u64
+}
+
+@derive(Copy)
+priv struct Held {
+    slot: u32
+    frame_num: u32
+    long_term: bool
+    long_index: u32
+    top: i32
+    bottom: i32
+}
+
+/// The state that H.264 decoding carries from picture to picture.
+pub struct H264 {
+    priv sps: Vec<Option<Sps264>>
+    priv pps: Vec<Option<Pps264>>
+    priv active: Option<Sps264>
+    priv held: Vec<Held>
+    priv max_long_index: Option<u32>
+    priv prev_reference_frame_num: u32
+    priv prev_frame_num: u32
+    priv prev_frame_num_offset: i64
+    priv prev_poc_msb: i64
+    priv prev_poc_lsb: i64
+}
+
+pub fn H264.new() -> H264 {
+    let sps: Vec<Option<Sps264>> = []
+    for _ in 0u64..32 { sps.push(.None) }
+    let pps: Vec<Option<Pps264>> = []
+    for _ in 0u64..256 { pps.push(.None) }
+    let held: Vec<Held> = []
+    H264 {
+        sps, pps, active: .None, held, max_long_index: .None, prev_reference_frame_num: 0,
+        prev_frame_num: 0, prev_frame_num_offset: 0, prev_poc_msb: 0, prev_poc_lsb: 0,
+    }
+}
+
+/// Forgets the reference pictures, so that the next picture must be a keyframe. Parameter sets stay.
+pub fn H264.reset(mut d: H264) {
+    d.active = .None
+    d.held.clear()
+}
+
+priv fn parse_sps(mut r: Bits) -> (u32, Sps264) fails { Fault } {
+    let profile_idc = Bits.u(mut r, 8)?
+    Bits.skip(mut r, 16)?
+    let id = Bits.ue(mut r, 31)?
+    if profile_idc == 100 || profile_idc == 110 || profile_idc == 122 || profile_idc == 244
+        || profile_idc == 44 || profile_idc == 83 || profile_idc == 86 || profile_idc == 118
+        || profile_idc == 128 || profile_idc == 138 || profile_idc == 139 || profile_idc == 134
+        || profile_idc == 135 {
+        if Bits.ue(mut r, 3)? != 1 { fail Fault.Unsupported }
+        if Bits.ue(mut r, 6)? != 0 { fail Fault.Unsupported }
+        if Bits.ue(mut r, 6)? != 0 { fail Fault.Unsupported }
+        // Lossless coding and scaling matrices.
+        if Bits.flag(mut r)? { fail Fault.Unsupported }
+        if Bits.flag(mut r)? { fail Fault.Unsupported }
+    }
+    let frame_num_bits = Bits.ue(mut r, 12)? + 4
+    let poc_type = Bits.ue(mut r, 2)?
+    let poc_lsb_bits = 4u32
+    let delta_poc_always_zero = false
+    let offset_for_non_ref = 0i32
+    let offset_top_to_bottom = 0i32
+    let cycle: Vec<i32> = []
+    if poc_type == 0 {
+        poc_lsb_bits = Bits.ue(mut r, 12)? + 4
+    } else if poc_type == 1 {
+        delta_poc_always_zero = Bits.flag(mut r)?
+        offset_for_non_ref = Bits.se(mut r, -1048576, 1048576)?
+        offset_top_to_bottom = Bits.se(mut r, -1048576, 1048576)?
+        let length = Bits.ue(mut r, 255)?
+        for _ in 0..length { cycle.push(Bits.se(mut r, -1048576, 1048576)?) }
+    }
+    let max_num_ref_frames = Bits.ue(mut r, 16)?
+    let gaps_allowed = Bits.flag(mut r)?
+    let width_mbs = Bits.ue(mut r, 1023)? + 1
+    let height_mbs = Bits.ue(mut r, 1023)? + 1
+    // Fields and interlaced frames.
+    if !Bits.flag(mut r)? { fail Fault.Unsupported }
+    let direct_8x8 = Bits.flag(mut r)?
+    let width = width_mbs * 16
+    let height = height_mbs * 16
+    if Bits.flag(mut r)? {
+        // A picture that does not start at the top left corner of the coded one.
+        if Bits.ue(mut r, 8191)? != 0 { fail Fault.Unsupported }
+        let right = Bits.ue(mut r, 8191)? * 2
+        if Bits.ue(mut r, 8191)? != 0 { fail Fault.Unsupported }
+        let bottom = Bits.ue(mut r, 8191)? * 2
+        if right >= width || bottom >= height { fail Fault.Bad }
+        width = width - right
+        height = height - bottom
+    }
+    (id, Sps264 {
+        profile_idc, frame_num_bits, poc_type, poc_lsb_bits, delta_poc_always_zero, offset_for_non_ref,
+        offset_top_to_bottom, cycle, max_num_ref_frames, gaps_allowed, width_mbs, height_mbs, width,
+        height, direct_8x8,
+    })
+}
+
+priv fn parse_pps(mut r: Bits) -> (u32, Pps264) fails { Fault } {
+    let id = Bits.ue(mut r, 255)?
+    let sps = Bits.ue(mut r, 31)?
+    let entropy_coding = Bits.flag(mut r)?
+    let bottom_field_poc_present = Bits.flag(mut r)?
+    // Slice groups.
+    if Bits.ue(mut r, 7)? != 0 { fail Fault.Unsupported }
+    let default_refs = Bits.ue(mut r, 31)? + 1
+    let _ = Bits.ue(mut r, 31)?
+    let weighted_pred = Bits.flag(mut r)?
+    Bits.skip(mut r, 2)?
+    let pic_init_qp = Bits.se(mut r, -26, 25)?
+    let pic_init_qs = Bits.se(mut r, -26, 25)?
+    let chroma_qp_offset = Bits.se(mut r, -12, 12)?
+    let deblocking_control_present = Bits.flag(mut r)?
+    let constrained_intra = Bits.flag(mut r)?
+    // Redundant pictures.
+    if Bits.flag(mut r)? { fail Fault.Unsupported }
+    let transform_8x8 = false
+    let second_chroma_qp_offset = chroma_qp_offset
+    if Bits.more(r) {
+        transform_8x8 = Bits.flag(mut r)?
+        // Scaling matrices.
+        if Bits.flag(mut r)? { fail Fault.Unsupported }
+        second_chroma_qp_offset = Bits.se(mut r, -12, 12)?
+    }
+    (id, Pps264 {
+        sps, entropy_coding, bottom_field_poc_present, default_refs, weighted_pred, pic_init_qp,
+        pic_init_qs, chroma_qp_offset, second_chroma_qp_offset, deblocking_control_present,
+        constrained_intra, transform_8x8,
+    })
+}
+
+/// A set that was never received means that the stream was joined after its keyframe.
+priv fn H264.pps_of(d: H264, id: u32) -> Pps264 fails { Fault } {
+    match d.pps[id.to_u64()] {
+        .Some(p) => p,
+        .None => fail Fault.NeedKeyframe,
+    }
+}
+
+priv fn H264.sps_of(d: H264, id: u32) -> Sps264 fails { Fault } {
+    match d.sps[id.to_u64()] {
+        .Some(s) => s.clone(),
+        .None => fail Fault.NeedKeyframe,
+    }
+}
+
+priv fn H264.header(d: H264, mut r: Bits, idr: bool, reference: bool) -> Header264 fails { Fault } {
+    let first_mb = Bits.ue(mut r, 1048575)?
+    let slice_type = Bits.ue(mut r, 9)? % 5
+    // B, SP and SI slices.
+    if slice_type != 0 && slice_type != 2 { fail Fault.Unsupported }
+    let pps_id = Bits.ue(mut r, 255)?
+    let pps = H264.pps_of(d, pps_id)?
+    let sps = H264.sps_of(d, pps.sps)?
+    let frame_num = Bits.u(mut r, sps.frame_num_bits.to_u64())?
+    let idr_id = if idr { Bits.ue(mut r, 65535)? } else { 0u32 }
+    let poc_lsb = 0u32
+    let delta_bottom = 0i32
+    let delta_poc0 = 0i32
+    let delta_poc1 = 0i32
+    if sps.poc_type == 0 {
+        poc_lsb = Bits.u(mut r, sps.poc_lsb_bits.to_u64())?
+        if pps.bottom_field_poc_present { delta_bottom = Bits.se(mut r, -1048576, 1048576)? }
+    } else if sps.poc_type == 1 && !sps.delta_poc_always_zero {
+        delta_poc0 = Bits.se(mut r, -1048576, 1048576)?
+        if pps.bottom_field_poc_present { delta_poc1 = Bits.se(mut r, -1048576, 1048576)? }
+    }
+    let refs = 0u32
+    let changes: Vec<Change> = []
+    if slice_type == 0 {
+        refs = if Bits.flag(mut r)? { Bits.ue(mut r, 31)? + 1 } else { pps.default_refs }
+        if refs > 16 { fail Fault.Bad }
+        if Bits.flag(mut r)? {
+            loop {
+                let op = Bits.ue(mut r, 3)?
+                if op == 3 { break }
+                if changes.len() == 32 { fail Fault.Bad }
+                changes.push(Change { op, value: Bits.ue(mut r, 1048575)? })
+            }
+        }
+        if pps.weighted_pred { fail Fault.Unsupported }
+    }
+    let long_term_reference = false
+    let adaptive = false
+    let operations: Vec<Mmco> = []
+    if reference {
+        if idr {
+            Bits.skip(mut r, 1)?
+            long_term_reference = Bits.flag(mut r)?
+        } else {
+            adaptive = Bits.flag(mut r)?
+            if adaptive {
+                loop {
+                    let op = Bits.ue(mut r, 6)?
+                    if op == 0 { break }
+                    if operations.len() == 66 { fail Fault.Bad }
+                    let difference = 0u32
+                    let long_term = 0u32
+                    if op == 1 || op == 3 { difference = Bits.ue(mut r, 1048575)? + 1 }
+                    if op == 2 || op == 3 || op == 6 { long_term = Bits.ue(mut r, 31)? }
+                    if op == 4 { long_term = Bits.ue(mut r, 32)? }
+                    operations.push(Mmco { op, difference, long_term })
+                }
+            }
+        }
+    }
+    let cabac_init_idc = 0u32
+    if pps.entropy_coding && slice_type == 0 { cabac_init_idc = Bits.ue(mut r, 2)? }
+    let qp_delta = Bits.se(mut r, -87, 77)?
+    let disable_deblocking = 0u32
+    let alpha_offset = 0i32
+    let beta_offset = 0i32
+    if pps.deblocking_control_present {
+        disable_deblocking = Bits.ue(mut r, 2)?
+        if disable_deblocking != 1 {
+            alpha_offset = Bits.se(mut r, -6, 6)?
+            beta_offset = Bits.se(mut r, -6, 6)?
+        }
+    }
+    Header264 {
+        first_mb, slice_type, pps: pps_id, frame_num, idr_id, poc_lsb, delta_bottom, delta_poc0, delta_poc1,
+        refs, changes, long_term_reference, adaptive, operations, cabac_init_idc, qp_delta,
+        disable_deblocking, alpha_offset, beta_offset, data_bit_offset: 8 + Bits.position(r),
+    }
+}
+
+/// `frame_num` of a held picture as seen from the current one (FrameNumWrap).
+priv fn wrapped(held: u32, current: u32, max: i64) -> i64 {
+    if held > current { held.to_i64() - max } else { held.to_i64() }
+}
+
+/// The short-term picture with picture number `number`.
+priv fn find_short(held: [Held], number: i64, current: u32, max: i64) -> Option<u64> {
+    for i in 0..held.len() {
+        if !held[i].long_term && wrapped(held[i].frame_num, current, max) == number { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_long(held: [Held], index: u32) -> Option<u64> {
+    for i in 0..held.len() {
+        if held[i].long_term && held[i].long_index == index { return .Some(i) }
+    }
+    .None
+}
+
+/// Reference picture list 0 of a P slice, as indices into the held pictures (8.2.4).
+priv fn list_of(held: [Held], header: Header264, max: i64) -> [u8; 32] fails { Fault } {
+    let list: Vec<u8> = []
+    // Short-term pictures, newest first, then long-term pictures by their index.
+    let below = max
+    loop {
+        let best: Option<u64> = .None
+        let best_number = 0 - max
+        for i in 0..held.len() {
+            let number = wrapped(held[i].frame_num, header.frame_num, max)
+            if !held[i].long_term && number < below && number >= best_number {
+                best = .Some(i)
+                best_number = number
+            }
+        }
+        let .Some(i) = best else { break }
+        list.push(i.to_u8())
+        below = best_number
+    }
+    for index in 0u32..32 {
+        if find_long(held, index) is .Some(i) { list.push(i.to_u8()) }
+    }
+    let size = header.refs.to_u64()
+    list.resize_u8(size + 1, NO_REFERENCE)
+
+    let predicted = header.frame_num.to_i64()
+    let at = 0u64
+    for c in 0..header.changes.len() {
+        let change = header.changes[c]
+        if at >= size { fail Fault.Bad }
+        let found: Option<u64> = .None
+        if change.op == 2 {
+            found = find_long(held, change.value)
+        } else {
+            let step = change.value.to_i64() + 1
+            if step > max { fail Fault.Bad }
+            predicted = if change.op == 0 { predicted - step } else { predicted + step }
+            if predicted < 0 { predicted = predicted + max }
+            if predicted >= max { predicted = predicted - max }
+            let number = if predicted > header.frame_num.to_i64() { predicted - max } else { predicted }
+            found = find_short(held, number, header.frame_num, max)
+        }
+        let .Some(picture) = found else { fail Fault.NeedKeyframe }
+        list.insert(at, picture.to_u8()) catch { std.NotFound { .. } => fail Fault.Bad }
+        at = at + 1
+        let i = at
+        while i < list.len() {
+            if list[i] == picture.to_u8() {
+                let _ = list.remove(i) catch { std.NotFound { .. } => fail Fault.Bad }
+            } else {
+                i = i + 1
+            }
+        }
+        list.resize_u8(size + 1, NO_REFERENCE)
+    }
+    let out = [NO_REFERENCE; 32]
+    for i in 0..size { out[i] = list[i] }
+    out
+}
+
+/// Marks reference pictures after a picture that is itself a reference (8.2.5). Returns the current
+/// picture as it is to be held.
+priv fn H264.mark(mut d: H264, sps: Sps264, header: Header264, idr: bool, current: Held) -> Held
+    fails { Fault } {
+    let max = 1i64 << sps.frame_num_bits.to_i64()
+    let limit = std.num.max(sps.max_num_ref_frames, 1u32).to_u64()
+    let kept = current
+    if idr {
+        d.held.clear()
+        d.max_long_index = .None
+        if header.long_term_reference {
+            kept.long_term = true
+            d.max_long_index = .Some(0)
+        }
+        return kept
+    }
+    if !header.adaptive {
+        if d.held.len() >= limit {
+            // The oldest short-term picture makes room.
+            let oldest: Option<u64> = .None
+            let oldest_number = max
+            for i in 0..d.held.len() {
+                let number = wrapped(d.held[i].frame_num, header.frame_num, max)
+                if !d.held[i].long_term && number < oldest_number {
+                    oldest = .Some(i)
+                    oldest_number = number
+                }
+            }
+            let .Some(i) = oldest else { fail Fault.Bad }
+            let _ = d.held.remove(i) catch { std.NotFound { .. } => fail Fault.Bad }
+        }
+    }
+    for o in 0..header.operations.len() {
+        let operation = header.operations[o]
+        if operation.op == 1 || operation.op == 3 {
+            let number = header.frame_num.to_i64() - operation.difference.to_i64()
+            let .Some(i) = find_short(d.held, number, header.frame_num, max) else { fail Fault.Bad }
+            if operation.op == 1 {
+                let _ = d.held.remove(i) catch { std.NotFound { .. } => fail Fault.Bad }
+            } else {
+                let index = operation.long_term
+                let allowed = match d.max_long_index { .Some(m) => index <= m, .None => false }
+                if !allowed { fail Fault.Bad }
+                let picture = d.held[i]
+                let _ = d.held.remove(i) catch { std.NotFound { .. } => fail Fault.Bad }
+                if find_long(d.held, index) is .Some(other) { let _ = d.held.remove(other) catch { std.NotFound { .. } => fail Fault.Bad } }
+                d.held.push(Held { long_term: true, long_index: index, ..picture })
+            }
+        } else if operation.op == 2 {
+            let .Some(i) = find_long(d.held, operation.long_term) else { fail Fault.Bad }
+            let _ = d.held.remove(i) catch { std.NotFound { .. } => fail Fault.Bad }
+        } else if operation.op == 4 {
+            let count = operation.long_term
+            let i = 0u64
+            while i < d.held.len() {
+                if d.held[i].long_term && d.held[i].long_index >= count {
+                    let _ = d.held.remove(i) catch { std.NotFound { .. } => fail Fault.Bad }
+                } else {
+                    i = i + 1
+                }
+            }
+            d.max_long_index = if count == 0 { .None } else { .Some(count - 1) }
+        } else if operation.op == 5 {
+            d.held.clear()
+            d.max_long_index = .None
+            let lowest = std.num.min(kept.top, kept.bottom)
+            kept.top = kept.top - lowest
+            kept.bottom = kept.bottom - lowest
+            kept.frame_num = 0
+        } else if operation.op == 6 {
+            let index = operation.long_term
+            let allowed = match d.max_long_index { .Some(m) => index <= m, .None => false }
+            if !allowed { fail Fault.Bad }
+            if find_long(d.held, index) is .Some(other) { let _ = d.held.remove(other) catch { std.NotFound { .. } => fail Fault.Bad } }
+            kept.long_term = true
+            kept.long_index = index
+        }
+    }
+    if d.held.len() >= limit { fail Fault.Bad }
+    kept
+}
+
+priv fn to_i32(value: i64) -> i32 fails { Fault } {
+    if value < -2147483648 || value > 2147483647 { fail Fault.Bad }
+    value.to_i32()
+}
+
+/// Reads one frame in Annex B format: the parameter sets it carries and the slices of one picture.
+pub fn H264.frame(mut d: H264, data: [u8]) -> Frame264 fails { Fault } {
+    // Slice offsets are 32-bit byte positions in the original input.
+    if data.len() > 0xffff_ffff { fail Fault.Unsupported }
+    let found = units(data)?
+    let slices: Vec<Slice264> = []
+    let headers: Vec<Header264> = []
+    let idr = false
+    let reference = false
+    for n in 0..found.len() {
+        let unit = found[n]
+        let start = unit.offset
+        let bytes = data[start..start + unit.size]
+        if bytes[0] >= 128 { fail Fault.Bad }
+        let kind = bytes[0] & 31
+        // A new parameter set belongs to the next picture. It cannot change the
+        // parameters used to interpret the slices already in this access unit.
+        if !headers.is_empty() && (kind == 7 || kind == 8) { fail Fault.Bad }
+        if kind == 7 {
+            let r = Bits.of(bytes, 1)
+            let (id, sps) = parse_sps(mut r)?
+            d.sps[id.to_u64()] = .Some(move sps)
+        } else if kind == 8 {
+            let r = Bits.of(bytes, 1)
+            let (id, pps) = parse_pps(mut r)?
+            d.pps[id.to_u64()] = .Some(pps)
+        } else if kind == 2 || kind == 3 || kind == 4 {
+            // Data partitioning.
+            fail Fault.Unsupported
+        } else if kind == 1 || kind == 5 {
+            let this_idr = kind == 5
+            let this_reference = bytes[0] >> 5 != 0
+            if this_idr && !this_reference { fail Fault.Bad }
+            let r = Bits.of(bytes, 1)
+            let header = H264.header(d, mut r, this_idr, this_reference)?
+            if headers.is_empty() {
+                idr = this_idr
+                reference = this_reference
+                if header.first_mb != 0 { fail Fault.Bad }
+            } else {
+                // Every slice belongs to the same picture, in order.
+                let first = headers.len() - 1
+                if this_idr != idr || this_reference != reference || header.pps != headers[first].pps
+                    || header.frame_num != headers[first].frame_num || header.idr_id != headers[first].idr_id
+                    || header.poc_lsb != headers[first].poc_lsb || header.first_mb <= headers[first].first_mb {
+                    fail Fault.Bad
+                }
+            }
+            if slices.len() == MAX_SLICES { fail Fault.Unsupported }
+            slices.push(Slice264 {
+                offset: unit.offset.to_u32(), size: unit.size.to_u32(),
+                data_bit_offset: header.data_bit_offset.to_u32(), first_mb: header.first_mb,
+                slice_type: header.slice_type, list_size: header.refs,
+                cabac_init_idc: header.cabac_init_idc, qp_delta: header.qp_delta,
+                disable_deblocking: header.disable_deblocking, alpha_offset: header.alpha_offset,
+                beta_offset: header.beta_offset, list: [NO_REFERENCE; 32],
+            })
+            headers.push(move header)
+        }
+    }
+    if headers.is_empty() { fail Fault.Bad }
+    let picture = H264.picture(mut d, headers, mut slices, idr, reference)?
+    Frame264 { keyframe: idr, picture, slices }
+}
+
+priv fn H264.picture(mut d: H264, headers: [Header264], mut slices: Vec<Slice264>, idr: bool,
+    reference: bool) -> Picture264 fails { Fault } {
+    let pps = H264.pps_of(d, headers[0].pps)?
+    let sps = H264.sps_of(d, pps.sps)?
+    let max = 1i64 << sps.frame_num_bits.to_i64()
+    let frame_num = headers[0].frame_num
+    let macroblocks = sps.width_mbs.to_u64() * sps.height_mbs.to_u64()
+    if slices[slices.len() - 1].first_mb.to_u64() >= macroblocks { fail Fault.Bad }
+    if idr {
+        d.held.clear()
+        d.active = .Some(sps.clone())
+        if frame_num != 0 { fail Fault.Bad }
+    } else {
+        // The pictures that this one builds on must have been decoded from the same sequence.
+        let same = match d.active { .Some(a) => a == sps, .None => false }
+        if !same { fail Fault.NeedKeyframe }
+        if frame_num != d.prev_reference_frame_num
+            && frame_num.to_i64() != (d.prev_reference_frame_num.to_i64() + 1) % max {
+            fail Fault.NeedKeyframe
+        }
+    }
+
+    // Picture order count (8.2.1).
+    let top = 0i64
+    let bottom = 0i64
+    let poc_msb = 0i64
+    let poc_lsb = headers[0].poc_lsb.to_i64()
+    let offset = 0i64
+    if !idr {
+        offset = d.prev_frame_num_offset
+        if d.prev_frame_num > frame_num { offset = offset + max }
+        if offset > 1073741824 { fail Fault.Bad }
+    }
+    if sps.poc_type == 0 {
+        let lsb_max = 1i64 << sps.poc_lsb_bits.to_i64()
+        let prev_msb = if idr { 0i64 } else { d.prev_poc_msb }
+        let prev_lsb = if idr { 0i64 } else { d.prev_poc_lsb }
+        poc_msb = prev_msb
+        if poc_lsb < prev_lsb && prev_lsb - poc_lsb >= lsb_max / 2 {
+            poc_msb = prev_msb + lsb_max
+        } else if poc_lsb > prev_lsb && poc_lsb - prev_lsb > lsb_max / 2 {
+            poc_msb = prev_msb - lsb_max
+        }
+        top = poc_msb + poc_lsb
+        bottom = top + headers[0].delta_bottom.to_i64()
+    } else if sps.poc_type == 1 {
+        let length = sps.cycle.len().to_i64()
+        let number = if length != 0 { offset + frame_num.to_i64() } else { 0i64 }
+        if !reference && number > 0 { number = number - 1 }
+        let expected = 0i64
+        if number > 0 {
+            let cycle = 0i64
+            for i in 0..sps.cycle.len() { cycle = cycle + sps.cycle[i].to_i64() }
+            expected = (number - 1) / length * cycle
+            let within = (number - 1) % length
+            for i in 0..sps.cycle.len() {
+                if i.to_i64() <= within { expected = expected + sps.cycle[i].to_i64() }
+            }
+        }
+        if !reference { expected = expected + sps.offset_for_non_ref.to_i64() }
+        top = expected + headers[0].delta_poc0.to_i64()
+        bottom = top + sps.offset_top_to_bottom.to_i64() + headers[0].delta_poc1.to_i64()
+    } else {
+        let value = if idr { 0i64 } else { 2 * (offset + frame_num.to_i64()) - (if reference { 0i64 } else { 1i64 }) }
+        top = value
+        bottom = value
+    }
+
+    let slot = 0u32
+    loop {
+        let used = false
+        for i in 0..d.held.len() {
+            if d.held[i].slot == slot { used = true }
+        }
+        if !used { break }
+        slot = slot + 1
+    }
+    let current = Held {
+        slot, frame_num, long_term: false, long_index: 0, top: to_i32(top)?, bottom: to_i32(bottom)?,
+    }
+
+    let none = Reference264 { slot: 0, frame_index: 0, long_term: 0, top: 0, bottom: 0 }
+    let references = [none; 16]
+    let count = d.held.len()
+    if count > 16 { fail Fault.Bad }
+    for i in 0..count {
+        let held = d.held[i]
+        references[i] = Reference264 {
+            slot: held.slot, frame_index: if held.long_term { held.long_index } else { held.frame_num },
+            long_term: if held.long_term { 1 } else { 0 }, top: held.top, bottom: held.bottom,
+        }
+    }
+    for s in 0..slices.len() {
+        if headers[s].slice_type == 0 {
+            if count == 0 { fail Fault.NeedKeyframe }
+            let list = list_of(d.held, headers[s], max)?
+            let slice = slices[s]
+            slices[s] = Slice264 { list, ..slice }
+        }
+    }
+
+    let picture = Picture264 {
+        width: sps.width, height: sps.height, width_mbs: sps.width_mbs, height_mbs: sps.height_mbs,
+        profile_idc: sps.profile_idc, max_num_ref_frames: sps.max_num_ref_frames,
+        frame_num_bits_minus4: sps.frame_num_bits - 4, poc_type: sps.poc_type,
+        poc_lsb_bits_minus4: sps.poc_lsb_bits - 4, delta_poc_always_zero: flag_of(sps.delta_poc_always_zero),
+        direct_8x8: flag_of(sps.direct_8x8), gaps_allowed: flag_of(sps.gaps_allowed),
+        pic_init_qp_minus26: pps.pic_init_qp, pic_init_qs_minus26: pps.pic_init_qs,
+        chroma_qp_offset: pps.chroma_qp_offset, second_chroma_qp_offset: pps.second_chroma_qp_offset,
+        entropy_coding: flag_of(pps.entropy_coding),
+        bottom_field_poc_present: flag_of(pps.bottom_field_poc_present),
+        transform_8x8: flag_of(pps.transform_8x8), constrained_intra: flag_of(pps.constrained_intra),
+        deblocking_control_present: flag_of(pps.deblocking_control_present),
+        refs_default_minus1: pps.default_refs - 1, is_reference: flag_of(reference), frame_num, slot,
+        top: current.top, bottom: current.bottom, reference_count: count.to_u32(), references,
+    }
+
+    let after = current
+    let reset = false
+    if reference {
+        after = H264.mark(mut d, sps, headers[0], idr, current)?
+        for i in 0..headers[0].operations.len() {
+            if headers[0].operations[i].op == 5 { reset = true }
+        }
+        d.held.push(after)
+        d.prev_reference_frame_num = after.frame_num
+        // After a memory reset the next picture counts from this one's new numbers.
+        d.prev_poc_msb = if reset { 0i64 } else { poc_msb }
+        d.prev_poc_lsb = if reset { after.top.to_i64() } else { poc_lsb }
+    }
+    d.prev_frame_num = after.frame_num
+    d.prev_frame_num_offset = if reset { 0i64 } else { offset }
+    picture
+}
+
+priv fn flag_of(value: bool) -> u32 {
+    if value { 1 } else { 0 }
+}
