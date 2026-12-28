@@ -103,6 +103,16 @@ Tests include header samples from VA-API on Linux and VideoToolbox on macOS.
 | `make outside` | A fresh project builds against the local Git commit |
 | `make installed` | A fresh project installs the published tag and runs the example |
 
+## Related Blood libraries
+
+- [h264.blood](https://github.com/rvben/h264.blood) Decode progressive H.264 video into YCbCr planes in pure Blood.
+- [rtsp.blood](https://github.com/rvben/rtsp.blood) Negotiate camera streams and parse RTSP, SDP and RTP packets.
+- [rtc.blood](https://github.com/rvben/rtc.blood) Send media over WebRTC with an experimental transport.
+- [onvif.blood](https://github.com/rvben/onvif.blood) Discover cameras, request stream URLs and control pan, tilt and zoom.
+- [vision.blood](https://github.com/rvben/vision.blood) Prepare images for detection, measure motion and track objects.
+- [onnx.blood](https://github.com/rvben/onnx.blood) Run float32 models with an installed copy of ONNX Runtime.
+- [mqtt.blood](https://github.com/rvben/mqtt.blood) Publish events and subscribe to commands over MQTT 3.1.1.
+
 ## License
 
 [MIT](LICENSE)
