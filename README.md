@@ -103,6 +103,18 @@ Tests include header samples from VA-API on Linux and VideoToolbox on macOS.
 | `make outside` | A fresh project builds against the local Git commit |
 | `make installed` | A fresh project installs the published tag and runs the example |
 
+## Try another compiler
+
+From the repository root, run the checks and [example](example/main.blood)
+with a specific Blood executable. Use an absolute path to the unpacked compiler.
+
+```sh
+make compat BLOOD=/path/to/blood
+```
+
+The target prints the compiler version, ignores workspace toolchain pins for this
+run and reruns the tests without cached verdicts.
+
 ## Related Blood libraries
 
 - [h264.blood](https://github.com/rvben/h264.blood) Decode progressive H.264 video into YCbCr planes in pure Blood.
