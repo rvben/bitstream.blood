@@ -103,6 +103,10 @@ Tests include header samples from VA-API on Linux and VideoToolbox on macOS.
 | `make outside` | A fresh project builds against the local Git commit |
 | `make installed` | A fresh project installs the published tag and runs the example |
 
+For quick reruns, use `make test-cached TEST_DB="$HOME/.cache/blood$PWD/tests"`.
+Keep this database private to one trusted checkout at a stable path.
+Blood can reuse passing results for unchanged tests. `make check` runs the full suite.
+
 ## Try another compiler
 
 From the repository root, run the checks and [example](example/main.blood)
